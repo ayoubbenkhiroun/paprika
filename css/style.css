@@ -1560,6 +1560,58 @@ tr:hover td {
   cursor: not-allowed;
 }
 
+.pmg-io-copy-btn {
+  border-color: rgba(0, 156, 215, 0.35);
+  background: linear-gradient(135deg, rgba(0, 156, 215, 0.06) 0%, rgba(0, 56, 130, 0.04) 100%);
+  color: #003882;
+  padding: 10px 18px;
+  font-size: 13.5px;
+  letter-spacing: 0.15px;
+}
+
+.pmg-io-copy-btn:hover:not(:disabled) {
+  background: linear-gradient(135deg, rgba(0, 156, 215, 0.14) 0%, rgba(0, 56, 130, 0.08) 100%);
+  border-color: #009cd7;
+  color: #002c66;
+  box-shadow: 0 4px 12px rgba(0, 156, 215, 0.2);
+  transform: translateY(-2px);
+}
+
+.pmg-io-copy-btn.is-copied {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.14) 0%, rgba(5, 150, 105, 0.08) 100%);
+  border-color: #10b981;
+  color: #047857;
+  box-shadow: 0 4px 12px rgba(16, 185, 129, 0.2);
+}
+
+.pmg-btn-danger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: linear-gradient(135deg, #dc2626 0%, #ef4444 100%);
+  color: #ffffff;
+  border: none;
+  padding: 10px 18px;
+  border-radius: var(--border-radius-sm);
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.22s cubic-bezier(0.34, 1.56, 0.64, 1);
+  font-family: inherit;
+  box-shadow: 0 4px 14px rgba(220, 38, 38, 0.28);
+  letter-spacing: 0.15px;
+}
+
+.pmg-btn-danger:hover {
+  background: linear-gradient(135deg, #b91c1c 0%, #dc2626 100%);
+  box-shadow: 0 6px 18px rgba(220, 38, 38, 0.38);
+  transform: translateY(-2px);
+}
+
+.pmg-btn-danger:active {
+  transform: translateY(0);
+}
+
 /* ---------- Toolbar Filters & Search ---------- */
 .toolbar {
   display: flex;

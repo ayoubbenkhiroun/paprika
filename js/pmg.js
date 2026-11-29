@@ -1004,12 +1004,183 @@ window.loadPmgStateFromLocalStorage = function() {
   }
 };
 
+window.closePmgResetConfirmModal = function() {
+  const container = document.getElementById('pmgResetConfirmModalContainer');
+  if (container) container.innerHTML = '';
+};
+
 window.clearPmgStateLocalStorage = function() {
-  if (confirm("Voulez-vous vraiment réinitialiser le wizard PMG et effacer la sauvegarde locale ?")) {
-    localStorage.removeItem(PMG_PERSISTENCE_KEY);
-    window.pmgTempSubprocesses = [];
-    window.pmgActivities = [];
-    location.reload();
+  let container = document.getElementById('pmgResetConfirmModalContainer');
+  if (!container) {
+    container = document.createElement('div');
+    container.id = 'pmgResetConfirmModalContainer';
+    document.body.appendChild(container);
+  }
+
+  container.innerHTML = `
+    <div style="position:fixed; inset:0; background:rgba(15, 23, 42, 0.55); z-index:10000; display:flex; align-items:center; justify-content:center; padding:20px; backdrop-filter:blur(3px);" onclick="if(event.target===this) closePmgResetConfirmModal();">
+      <div style="background:var(--bg-card, #ffffff); border:1px solid var(--border-color, #e2e8f0); border-radius:14px; max-width:460px; width:100%; box-shadow:0 24px 60px rgba(15, 23, 42, 0.28); overflow:hidden; animation:fadeIn 0.16s ease-out;">
+        <div style="display:flex; align-items:flex-start; gap:14px; padding:20px 22px 16px;">
+          <div style="width:42px; height:42px; border-radius:12px; background:rgba(239, 68, 68, 0.12); color:#dc2626; display:flex; align-items:center; justify-content:center; font-size:20px; flex-shrink:0;">
+            🔄
+          </div>
+          <div style="flex:1; min-width:0;">
+            <div style="font-size:15.5px; font-weight:700; color:var(--text-primary, #0f172a); line-height:1.35;">
+              Réinitialiser le module PMG ?
+            </div>
+            <div style="margin-top:6px; font-size:13px; color:var(--text-secondary, #475569); line-height:1.5;">
+              Cette action effacera les fichiers BPMN importés, les 5 étapes du wizard et la sauvegarde locale, tout en restant sur l’écran d’importation PMG.
+            </div>
+          </div>
+          <button type="button" class="btn-ghost" onclick="closePmgResetConfirmModal()" style="width:30px; height:30px; padding:0; justify-content:center; flex-shrink:0; font-size:14px;" aria-label="Fermer">✕</button>
+        </div>
+
+        <div style="display:flex; justify-content:flex-end; align-items:center; gap:10px; padding:14px 22px; border-top:1px solid var(--border-color, #e2e8f0); background:var(--bg-hover, #f8fafc);">
+          <button type="button" class="btn-ghost" onclick="closePmgResetConfirmModal()">Annuler</button>
+          <button type="button" class="pmg-btn-danger" onclick="performPmgStateReset()">🔄 Réinitialiser</button>
+        </div>
+      </div>
+    </div>
+  `;
+};
+
+window.performPmgStateReset = function() {
+  window.closePmgResetConfirmModal();
+
+  // 1. Effacer la sauvegarde locale
+  try { localStorage.removeItem(PMG_PERSISTENCE_KEY); } catch (_) { /* ignore */ }
+
+  // 2. Réinitialiser l'état mémoire PMG
+  window.pmgXmlDoc = null;
+  window.pmgFileName = '';
+  window.pmgTempSubprocesses = [];
+  window.pmgActivities = [];
+  window.pmgProcessDetails = {};
+  window.pmgCurrentFileEntries = null;
+  window.pmgBatchResult = null;
+  window.pmgRootProcesses = [];
+  window.pmgExplicitParents = null;
+  window.pmgParentFilter = 'all';
+  window.pmgSharedSubprocesses = [];
+  window.pmgUploadedFiles = { step1: null, step2: null, step3: null, step4: null, bulk: null };
+  window.pmgActiveStep = 1;
+  window.pmgUiViewMode = 'order';
+  window.pmgCamundaSelectedFile = null;
+
+  if (window.pmgCamundaViewerInstance && typeof window.pmgCamundaViewerInstance.destroy === 'function') {
+    try { window.pmgCamundaViewerInstance.destroy(); } catch (_) { /* ignore */ }
+  }
+  window.pmgCamundaViewerInstance = null;
+  if (typeof window.hidePmgCamundaView === 'function') {
+    try { window.hidePmgCamundaView(); } catch (_) { /* ignore */ }
+  }
+  if (typeof window.closePmgIoJsonModal === 'function') {
+    try { window.closePmgIoJsonModal(); } catch (_) { /* ignore */ }
+  }
+  const inspModal = document.getElementById('pmgActivityInspectorModalContainer');
+  if (inspModal) inspModal.innerHTML = '';
+
+  // 3. Réinitialiser la zone de dépôt One-Shot et la synthèse
+  const fileOneShot = document.getElementById('fileInputPmgOneShot');
+  if (fileOneShot) fileOneShot.value = '';
+  const importJsonInput = document.getElementById('importPmgJsonFileInput');
+  if (importJsonInput) importJsonInput.value = '';
+
+  const uploadTitle = document.getElementById('uploadTitlePmgOneShot');
+  if (uploadTitle) {
+    uploadTitle.textContent = 'Glissez-déposez ici vos fichiers BPMN (Parent + Sous-processus)';
+  }
+  const uploadSub = document.getElementById('uploadSubPmgOneShot');
+  if (uploadSub) {
+    uploadSub.innerHTML = 'Formats acceptés : <strong>.bpmn</strong>, <strong>.xml</strong> — <em>Sélectionnez plusieurs fichiers simultanément ou glissez tout le dossier</em>';
+  }
+
+  const summaryEl = document.getElementById('pmgOneShotSummaryContainer');
+  if (summaryEl) {
+    summaryEl.style.display = 'none';
+    summaryEl.innerHTML = '';
+  }
+
+  const autoSaveBadge = document.getElementById('pmgAutoSaveBadge');
+  if (autoSaveBadge) {
+    autoSaveBadge.innerHTML = '💾 Auto-sauvegarde locale active (Anti-perte de données)';
+  }
+
+  // 4. Réinitialiser les métadonnées Étape 1 (et miroirs)
+  const resetFieldValues = {
+    pmgProcessNameStep: '',
+    pmgProcessIdStep: '',
+    pmgProcessOwnerStep: '',
+    pmgExporterStep: '',
+    pmgProcessVersionStep: '',
+    pmgPlatformVersionStep: '',
+    pmgProjectBadgesStep: '',
+    pmgDefaultProcessFilleStep: 'NA',
+    pmgProcessDescStep: '',
+    pmgProcessName: '',
+    pmgProcessId: '',
+    pmgProcessOwner: '',
+    pmgExporter: '',
+    pmgProcessVersion: '',
+    pmgPlatformVersion: '',
+    pmgProcessDesc: ''
+  };
+  Object.keys(resetFieldValues).forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = resetFieldValues[id];
+  });
+
+  // 5. Réinitialiser les KPIs, filtres, arborescence et tableaux des 5 étapes + matrice
+  ['pmgStep1Kpis', 'pmgStep2Kpis', 'pmgStep3Kpis', 'pmgStep4Kpis', 'pmgStep5Kpis'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = '';
+  });
+
+  const parentFilterContainer = document.getElementById('pmgParentFilterContainer');
+  if (parentFilterContainer) parentFilterContainer.style.display = 'none';
+  const parentChipsList = document.getElementById('pmgParentChipsList');
+  if (parentChipsList) parentChipsList.innerHTML = '';
+  const typeCheckboxesList = document.getElementById('pmgTypeCheckboxesList');
+  if (typeCheckboxesList) typeCheckboxesList.innerHTML = '';
+  const visualTreeBox = document.getElementById('pmgVisualTreeBox');
+  if (visualTreeBox) visualTreeBox.innerHTML = '';
+  const treeSearchInput = document.getElementById('pmgTreeSearchInput');
+  if (treeSearchInput) treeSearchInput.value = '';
+
+  ['pmgStep2ManualTableBody', 'pmgStep3ManualTableBody', 'pmgStep4ManualTableBody', 'pmgMatrixTableBody'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = '';
+  });
+
+  ['pmgStep3FilterCount', 'pmgStep4FilterCount', 'pmgStep5FilterCount'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = '🎯 <strong>0</strong> activités affichées';
+  });
+
+  if (typeof window.resetPmgStep3Filters === 'function') { try { window.resetPmgStep3Filters(); } catch (_) {} }
+  if (typeof window.resetPmgStep4Filters === 'function') { try { window.resetPmgStep4Filters(); } catch (_) {} }
+  if (typeof window.resetPmgStep5Filters === 'function') { try { window.resetPmgStep5Filters(); } catch (_) {} }
+  if (typeof window.resetPmgMatrixFilters === 'function') { try { window.resetPmgMatrixFilters(); } catch (_) {} }
+
+  const pmgMatrixTab = document.getElementById('pmgMatrixTab');
+  if (pmgMatrixTab) pmgMatrixTab.style.display = 'none';
+  const pmgDashboardTab = document.getElementById('pmgDashboardTab');
+  if (pmgDashboardTab) pmgDashboardTab.style.display = 'none';
+
+  // 6. Revenir proprement à l'étape 1 du wizard, sans quitter le module PMG
+  for (let s = 1; s <= 5; s++) {
+    const node = document.getElementById('step-node-' + s);
+    if (node) node.className = s === 1 ? 'step-node active' : 'step-node disabled';
+    const panel = document.getElementById('pmg-step-panel-' + s);
+    if (panel) panel.style.display = s === 1 ? 'block' : 'none';
+  }
+  const progress = document.getElementById('pmgStepperProgress');
+  if (progress) progress.style.width = '0%';
+
+  // S'assurer qu'on reste bien sur la vue Importation PMG
+  const importView = document.getElementById('view-pmg-import');
+  if (importView && typeof importView.scrollIntoView === 'function') {
+    try { importView.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (_) {}
   }
 };
 
@@ -2167,9 +2338,10 @@ window.pmgColFilters = {
  * Enveloppe un champ en mode consultation + icône crayon pour éditer.
  * Usage: pmgEditableField(`<input ...>`) ou pmgEditableField(`<textarea>...</textarea>`)
  */
-window.pmgEditableField = function(controlHtml) {
+window.pmgEditableField = function(controlHtml, extraBeforeEditHtml = '') {
   return `<div class="pmg-editable-wrap">
     ${controlHtml}
+    ${extraBeforeEditHtml || ''}
     <button type="button" class="pmg-edit-toggle" onclick="event.preventDefault(); event.stopPropagation(); togglePmgEditableField(this);" title="Modifier ce champ" aria-label="Modifier ce champ">✏️</button>
   </div>`;
 };
@@ -2228,10 +2400,48 @@ window.lockPmgEditableField = function(field, force) {
   else setTimeout(doLock, 120);
 };
 
+window.splitPmgVarList = function(val) {
+  if (Array.isArray(val)) {
+    const seen = new Set();
+    const res = [];
+    val.forEach(item => {
+      const s = String(item || '').trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        res.push(s);
+      }
+    });
+    return res;
+  }
+  const raw = String(val || '');
+  const parts = [];
+  let buf = '';
+  let depth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '(') depth++;
+    else if (ch === ')' && depth > 0) depth--;
+    if (ch === ',' && depth === 0) {
+      const trimmed = buf.trim();
+      if (trimmed) parts.push(trimmed);
+      buf = '';
+    } else {
+      buf += ch;
+    }
+  }
+  const last = buf.trim();
+  if (last) parts.push(last);
+  const seen = new Set();
+  return parts.filter(s => {
+    if (seen.has(s)) return false;
+    seen.add(s);
+    return true;
+  });
+};
+
 window.normalizePmgEditableValue = function(field, val) {
   if (field === 'inputs' || field === 'outputs') {
-    if (Array.isArray(val)) return val.map(s => String(s).trim()).filter(Boolean);
-    return String(val || '').split(',').map(s => s.trim()).filter(Boolean);
+    return window.splitPmgVarList(val);
   }
   let v = String(val ?? '').trim();
   if (field === 'userGroup' && /^—?\s*N\/A$/i.test(v)) v = '';
@@ -2254,6 +2464,9 @@ window.syncPmgStepActivityField = function(actId, field, val) {
       if (field === 'userGroup') act.userGroupWarning = !(act.userGroup || '').trim();
     });
   });
+  if ((field === 'inputs' || field === 'outputs') && typeof window.renderPmgStep4Kpis === 'function') {
+    try { window.renderPmgStep4Kpis(); } catch (_) { /* ignore */ }
+  }
   if (typeof window.savePmgStateToLocalStorage === 'function') {
     try { window.savePmgStateToLocalStorage(); } catch (_) { /* ignore */ }
   }
@@ -4640,10 +4853,16 @@ window.renderPmgStep3ManualTable = function() {
         </td>
         <td class="pmg-step3-meta-cell">${parentCell}</td>
         <td class="pmg-step3-field-cell">
-          ${window.pmgEditableField(`<input type="text" id="pmgInputsInput_${safeIdx}" class="pmg-step3-field-input" value="${escAttr(inputsVal)}" placeholder="Ex: varIn1, varIn2" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'inputs', this.value)">`)}
+          ${window.pmgEditableField(
+            `<input type="text" id="pmgInputsInput_${safeIdx}" class="pmg-step3-field-input" value="${escAttr(inputsVal)}" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'inputs', this.value)">`,
+            `<button type="button" class="pmg-edit-toggle pmg-io-view-btn" onclick="event.preventDefault(); event.stopPropagation(); openPmgIoJsonModal('${actKey}', 'inputs');" title="Afficher les inputs mapping en JSON" aria-label="Afficher les inputs mapping en JSON">👁️</button>`
+          )}
         </td>
         <td class="pmg-step3-field-cell">
-          ${window.pmgEditableField(`<input type="text" id="pmgOutputsInput_${safeIdx}" class="pmg-step3-field-input" value="${escAttr(outputsVal)}" placeholder="Ex: varOut1, varOut2" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'outputs', this.value)">`)}
+          ${window.pmgEditableField(
+            `<input type="text" id="pmgOutputsInput_${safeIdx}" class="pmg-step3-field-input" value="${escAttr(outputsVal)}" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'outputs', this.value)">`,
+            `<button type="button" class="pmg-edit-toggle pmg-io-view-btn" onclick="event.preventDefault(); event.stopPropagation(); openPmgIoJsonModal('${actKey}', 'outputs');" title="Afficher les outputs mapping en JSON" aria-label="Afficher les outputs mapping en JSON">👁️</button>`
+          )}
         </td>
       </tr>
     `;
@@ -4663,8 +4882,8 @@ window.validatePmgStep4Variables = function() {
       const inText = (document.getElementById(`pmgInputsInput_${idx}`)?.value || '').trim();
       const outText = (document.getElementById(`pmgOutputsInput_${idx}`)?.value || '').trim();
 
-      act.inputs = inText ? inText.split(',').map(v => v.trim()).filter(v => v) : [];
-      act.outputs = outText ? outText.split(',').map(v => v.trim()).filter(v => v) : [];
+      act.inputs = inText ? window.splitPmgVarList(inText) : [];
+      act.outputs = outText ? window.splitPmgVarList(outText) : [];
       if (act.inputs.length > 0 || act.outputs.length > 0) updatedCount++;
     });
 
@@ -4721,6 +4940,10 @@ window.validatePmgStep4Variables = function() {
     }
 
     alert(`Variables associées via le fichier.`);
+  }
+
+  if (typeof window.renderPmgStep4Kpis === 'function') {
+    window.renderPmgStep4Kpis();
   }
 
   // Advance to Step 5
@@ -4937,13 +5160,13 @@ window.validatePmgStep5AndFinish = function() {
     const inInput = document.getElementById(`pmgInputsInput_${idx}`);
     if (inInput) {
       const val = inInput.value.trim();
-      act.inputs = val ? val.split(',').map(v => v.trim()).filter(Boolean) : [];
+      act.inputs = val ? window.splitPmgVarList(val) : [];
     }
 
     const outInput = document.getElementById(`pmgOutputsInput_${idx}`);
     if (outInput) {
       const val = outInput.value.trim();
-      act.outputs = val ? val.split(',').map(v => v.trim()).filter(Boolean) : [];
+      act.outputs = val ? window.splitPmgVarList(val) : [];
     }
 
     // Step 5 (Realization Mode, Cases, Comments)
@@ -5998,7 +6221,7 @@ window.parseBpmnBatchForPmg = function(fileEntries) {
               || '';
             const taskDocEl = el.querySelector(':scope > documentation, :scope > bpmn\\:documentation');
             const comment = taskDocEl ? taskDocEl.textContent.trim() : '';
-            const { inputs, outputs } = extractIoForNode(el);
+            const { inputs, outputs, inputMappings, outputMappings } = extractIoForNode(el);
 
             let calledElement = '';
             if (localName === 'callactivity') {
@@ -6050,6 +6273,8 @@ window.parseBpmnBatchForPmg = function(fileEntries) {
               userGroupWarning,
               inputs,
               outputs,
+              inputMappings,
+              outputMappings,
               realizationMode,
               applicableCase,
               gatewayConditions,
@@ -6670,8 +6895,14 @@ window.renderPmgBatchSummary = function(batchResult) {
   );
   const totalIoVars = new Set();
   batchResult.structuredActivities.forEach(a => {
-    (a.inputs || []).forEach(v => totalIoVars.add(v));
-    (a.outputs || []).forEach(v => totalIoVars.add(v));
+    (a.inputs || []).forEach(v => {
+      const clean = getVarName(v);
+      if (clean) totalIoVars.add(clean);
+    });
+    (a.outputs || []).forEach(v => {
+      const clean = getVarName(v);
+      if (clean) totalIoVars.add(clean);
+    });
   });
 
   const subprocsCount = batchResult.resolvedSubprocesses.length;
@@ -7248,7 +7479,7 @@ function extractPmgActivities(xmlDoc) {
       let entity = laneName || poolName || 'Non défini';
       
       // Extract inputs & outputs
-      const { inputs, outputs } = extractIoForNode(el);
+      const { inputs, outputs, inputMappings, outputMappings } = extractIoForNode(el);
       
       activities.push({
         id,
@@ -7258,6 +7489,8 @@ function extractPmgActivities(xmlDoc) {
         entity,
         inputs,
         outputs,
+        inputMappings,
+        outputMappings,
         applicableCase: '',
         comment: ''
       });
@@ -7302,53 +7535,404 @@ function formatPmgVariable(target, source, type) {
   return baseName;
 }
 
-// Extract nested inputs/outputs under an activity XML node
+const PMG_IO_NS = {
+  BPMN: 'http://www.omg.org/spec/BPMN/20100524/MODEL',
+  ZEEBE: 'http://camunda.org/schema/zeebe/1.0',
+  ZEEBE_ALT: 'http://camunda.org/schema/1.0/zeebe',
+  CAMUNDA: 'http://camunda.org/schema/1.0/bpmn'
+};
+
+function getPmgXmlLocalName(el) {
+  if (!el || el.nodeType !== 1) return '';
+  if (el.localName) return String(el.localName).toLowerCase();
+  const tag = String(el.tagName || el.nodeName || '');
+  const idx = tag.indexOf(':');
+  return (idx !== -1 ? tag.slice(idx + 1) : tag).toLowerCase();
+}
+
+function getPmgXmlPrefix(el) {
+  if (!el || el.nodeType !== 1) return '';
+  if (el.prefix) return String(el.prefix).toLowerCase();
+  const tag = String(el.tagName || el.nodeName || '');
+  const idx = tag.indexOf(':');
+  return idx !== -1 ? tag.slice(0, idx).toLowerCase() : '';
+}
+
+function getPmgDirectChildElements(parent) {
+  const out = [];
+  if (!parent || !parent.childNodes) return out;
+  for (let i = 0; i < parent.childNodes.length; i++) {
+    const ch = parent.childNodes[i];
+    if (ch && ch.nodeType === 1) out.push(ch);
+  }
+  return out;
+}
+
+function isPmgZeebeNode(el) {
+  if (!el || el.nodeType !== 1) return false;
+  const ns = (el.namespaceURI || '').trim();
+  if (ns) {
+    return ns === PMG_IO_NS.ZEEBE || ns === PMG_IO_NS.ZEEBE_ALT;
+  }
+  return getPmgXmlPrefix(el) === 'zeebe';
+}
+
+function isPmgCamundaNode(el) {
+  if (!el || el.nodeType !== 1) return false;
+  const ns = (el.namespaceURI || '').trim();
+  if (ns) {
+    return ns === PMG_IO_NS.CAMUNDA;
+  }
+  return getPmgXmlPrefix(el) === 'camunda';
+}
+
+function isPmgExtensionElementsNode(el) {
+  if (!el || el.nodeType !== 1) return false;
+  if (getPmgXmlLocalName(el) !== 'extensionelements') return false;
+  const ns = (el.namespaceURI || '').trim();
+  if (!ns) {
+    const pfx = getPmgXmlPrefix(el);
+    return !pfx || pfx === 'bpmn' || pfx === 'bpmn2';
+  }
+  return ns === PMG_IO_NS.BPMN;
+}
+
+// Extract direct inputs/outputs under an activity XML node's own <extensionElements>
 function extractIoForNode(node) {
   const inputs = [];
   const outputs = [];
-  
-  const descendants = node.getElementsByTagName('*');
-  for (let i = 0; i < descendants.length; i++) {
-    const el = descendants[i];
-    const localName = el.localName ? el.localName.toLowerCase() : '';
-    const typeAttr = el.getAttribute('type') || '';
-    
-    // Zeebe / Camunda in/out
-    if (localName === 'input' || localName === 'in') {
-      const source = el.getAttribute('source') || el.getAttribute('sourceExpression') || '';
-      const target = el.getAttribute('target') || '';
-      const formatted = formatPmgVariable(target, source, typeAttr);
-      if (formatted) inputs.push(formatted);
-    } else if (localName === 'output' || localName === 'out') {
-      const source = el.getAttribute('source') || el.getAttribute('sourceExpression') || '';
-      const target = el.getAttribute('target') || '';
-      const formatted = formatPmgVariable(target, source, typeAttr);
-      if (formatted) outputs.push(formatted);
-    } else if (localName === 'inputparameter') {
-      const name = el.getAttribute('name') || '';
-      const val = el.textContent ? el.textContent.trim() : '';
-      const formatted = formatPmgVariable(name, val, typeAttr);
-      if (formatted) inputs.push(formatted);
-    } else if (localName === 'outputparameter') {
-      const name = el.getAttribute('name') || '';
-      const val = el.textContent ? el.textContent.trim() : '';
-      const formatted = formatPmgVariable(name, val, typeAttr);
-      if (formatted) outputs.push(formatted);
-    } else if (localName === 'formfield') {
-      const fieldId = el.getAttribute('id') || el.getAttribute('name') || '';
-      const fieldType = el.getAttribute('type') || '';
-      if (fieldId) {
-        const formatted = formatPmgVariable(fieldId, '', fieldType);
-        if (formatted) inputs.push(formatted);
+  const inputMappings = [];
+  const outputMappings = [];
+  const seenInputs = new Set();
+  const seenOutputs = new Set();
+
+  if (!node || node.nodeType !== 1) {
+    return { inputs, outputs, inputMappings, outputMappings };
+  }
+
+  const pushInput = (formatted, source, target) => {
+    if (!formatted || seenInputs.has(formatted)) return;
+    seenInputs.add(formatted);
+    inputs.push(formatted);
+    inputMappings.push({ source: source || '', target: target || '', formatted });
+  };
+
+  const pushOutput = (formatted, source, target) => {
+    if (!formatted || seenOutputs.has(formatted)) return;
+    seenOutputs.add(formatted);
+    outputs.push(formatted);
+    outputMappings.push({ source: source || '', target: target || '', formatted });
+  };
+
+  // Only inspect direct <bpmn:extensionElements> of this activity (never nested subProcesses/tasks)
+  const directChildren = getPmgDirectChildElements(node);
+  for (let i = 0; i < directChildren.length; i++) {
+    const extEl = directChildren[i];
+    if (!isPmgExtensionElementsNode(extEl)) continue;
+
+    const extChildren = getPmgDirectChildElements(extEl);
+    for (let j = 0; j < extChildren.length; j++) {
+      const child = extChildren[j];
+      const childLocal = getPmgXmlLocalName(child);
+
+      // 1. Zeebe <zeebe:ioMapping> -> direct <zeebe:input> / <zeebe:output>
+      if (childLocal === 'iomapping' && isPmgZeebeNode(child)) {
+        const ioItems = getPmgDirectChildElements(child);
+        for (let k = 0; k < ioItems.length; k++) {
+          const item = ioItems[k];
+          if (!isPmgZeebeNode(item)) continue;
+          const itemLocal = getPmgXmlLocalName(item);
+          if (itemLocal === 'input' || itemLocal === 'output') {
+            const source = item.getAttribute('source') || '';
+            const target = item.getAttribute('target') || '';
+            const typeAttr = item.getAttribute('type') || '';
+            const formatted = formatPmgVariable(target, source, typeAttr);
+            if (itemLocal === 'input') {
+              pushInput(formatted, source, target);
+            } else {
+              pushOutput(formatted, source, target);
+            }
+          }
+        }
+        continue;
+      }
+
+      // 2. Camunda 7 <camunda:in> / <camunda:out> directly under <extensionElements>
+      if ((childLocal === 'in' || childLocal === 'out') && isPmgCamundaNode(child)) {
+        const source = child.getAttribute('source') || child.getAttribute('sourceExpression') || '';
+        const target = child.getAttribute('target') || '';
+        const typeAttr = child.getAttribute('type') || '';
+        const formatted = formatPmgVariable(target, source, typeAttr);
+        if (childLocal === 'in') {
+          pushInput(formatted, source, target);
+        } else {
+          pushOutput(formatted, source, target);
+        }
+        continue;
+      }
+
+      // 3. Camunda 7 <camunda:inputOutput> -> direct <camunda:inputParameter> / <camunda:outputParameter>
+      if (childLocal === 'inputoutput' && isPmgCamundaNode(child)) {
+        const paramItems = getPmgDirectChildElements(child);
+        for (let k = 0; k < paramItems.length; k++) {
+          const item = paramItems[k];
+          if (!isPmgCamundaNode(item)) continue;
+          const itemLocal = getPmgXmlLocalName(item);
+          if (itemLocal === 'inputparameter' || itemLocal === 'outputparameter') {
+            const name = item.getAttribute('name') || '';
+            const typeAttr = item.getAttribute('type') || '';
+            const hasChildElements = getPmgDirectChildElements(item).length > 0;
+            const val = hasChildElements ? '' : (item.textContent ? item.textContent.trim() : '');
+            const formatted = formatPmgVariable(name, val, typeAttr);
+            if (itemLocal === 'inputparameter') {
+              pushInput(formatted, val, name);
+            } else {
+              pushOutput(formatted, val, name);
+            }
+          }
+        }
+        continue;
+      }
+
+      // 4. Camunda 7 <camunda:formData> -> direct <camunda:formField>
+      if (childLocal === 'formdata' && isPmgCamundaNode(child)) {
+        const formItems = getPmgDirectChildElements(child);
+        for (let k = 0; k < formItems.length; k++) {
+          const item = formItems[k];
+          if (!isPmgCamundaNode(item)) continue;
+          if (getPmgXmlLocalName(item) === 'formfield') {
+            const fieldId = item.getAttribute('id') || item.getAttribute('name') || '';
+            const fieldType = item.getAttribute('type') || '';
+            if (fieldId) {
+              const formatted = formatPmgVariable(fieldId, '', fieldType);
+              pushInput(formatted, '', fieldId);
+            }
+          }
+        }
+        continue;
+      }
+
+      // 5. Zeebe <zeebe:script expression="..." resultVariable="..." />
+      if (childLocal === 'script' && isPmgZeebeNode(child)) {
+        const resultVar = child.getAttribute('resultVariable') || '';
+        const expr = child.getAttribute('expression') || '';
+        if (resultVar) {
+          const formatted = formatPmgVariable(resultVar, expr, '');
+          pushOutput(formatted, expr, resultVar);
+        }
+        continue;
+      }
+
+      // 6. Zeebe <zeebe:calledDecision decisionId="..." resultVariable="..." />
+      if (childLocal === 'calleddecision' && isPmgZeebeNode(child)) {
+        const resultVar = child.getAttribute('resultVariable') || '';
+        const decisionId = child.getAttribute('decisionId') || '';
+        if (resultVar) {
+          const formatted = formatPmgVariable(resultVar, '', '');
+          pushOutput(formatted, decisionId, resultVar);
+        }
+        continue;
       }
     }
   }
-  
-  return { 
-    inputs: Array.from(new Set(inputs)), 
-    outputs: Array.from(new Set(outputs)) 
-  };
+
+  // 7. Direct <bpmn:multiInstanceLoopCharacteristics> (Zeebe loopCharacteristics / Camunda 7 collection)
+  for (let i = 0; i < directChildren.length; i++) {
+    const miEl = directChildren[i];
+    if (getPmgXmlLocalName(miEl) !== 'multiinstanceloopcharacteristics') continue;
+
+    // Camunda 7 attributes on multiInstanceLoopCharacteristics
+    const c7Col = miEl.getAttribute('camunda:collection') || '';
+    const c7Elem = miEl.getAttribute('camunda:elementVariable') || '';
+    if (c7Col || c7Elem) {
+      const formatted = formatPmgVariable(c7Elem || c7Col, c7Col, '');
+      pushInput(formatted, c7Col, c7Elem || c7Col);
+    }
+
+    const miChildren = getPmgDirectChildElements(miEl);
+    for (let j = 0; j < miChildren.length; j++) {
+      const miExt = miChildren[j];
+      if (!isPmgExtensionElementsNode(miExt)) continue;
+      const miExtChildren = getPmgDirectChildElements(miExt);
+      for (let k = 0; k < miExtChildren.length; k++) {
+        const loopEl = miExtChildren[k];
+        if (getPmgXmlLocalName(loopEl) === 'loopcharacteristics' && isPmgZeebeNode(loopEl)) {
+          const inCol = loopEl.getAttribute('inputCollection') || '';
+          const inElem = loopEl.getAttribute('inputElement') || '';
+          if (inCol || inElem) {
+            const formatted = formatPmgVariable(inElem || inCol, inCol, '');
+            pushInput(formatted, inCol, inElem || inCol);
+          }
+          const outCol = loopEl.getAttribute('outputCollection') || '';
+          const outElem = loopEl.getAttribute('outputElement') || '';
+          if (outCol || outElem) {
+            const formatted = formatPmgVariable(outCol || outElem, outElem, '');
+            pushOutput(formatted, outElem, outCol || outElem);
+          }
+        }
+      }
+    }
+  }
+
+  // 8. Camunda 7 resultVariable attribute directly on the activity node
+  const c7ResultVar = node.getAttribute('camunda:resultVariable') || '';
+  if (c7ResultVar) {
+    const formatted = formatPmgVariable(c7ResultVar, '', '');
+    pushOutput(formatted, '', c7ResultVar);
+  }
+
+  return { inputs, outputs, inputMappings, outputMappings };
 }
+window.extractIoForNode = extractIoForNode;
+window.formatPmgVariable = formatPmgVariable;
+
+// =========================================================================
+// POPUP JSON VIEWER POUR INPUTS / OUTPUTS MAPPING (ETAPE 4)
+// =========================================================================
+window.buildPmgIoJsonSkeleton = function(act, kind) {
+  const isOut = kind === 'outputs';
+  const rawList = isOut ? (act.outputs || []) : (act.inputs || []);
+
+  const payload = {};
+  rawList.forEach(item => {
+    const cleanName = typeof getVarName === 'function' ? getVarName(item) : String(item || '').trim();
+    if (!cleanName) return;
+    if (!Object.prototype.hasOwnProperty.call(payload, cleanName)) {
+      payload[cleanName] = '';
+    }
+  });
+
+  return JSON.stringify(payload, null, 2);
+};
+
+window.closePmgIoJsonModal = function() {
+  const container = document.getElementById('pmgIoJsonModalContainer');
+  if (container) container.innerHTML = '';
+};
+
+window.copyPmgIoJsonPayload = function(btn) {
+  const pre = document.getElementById('pmgIoJsonModalCode');
+  if (!pre) return;
+  const text = pre.textContent || '';
+  const done = () => {
+    if (!btn) return;
+    const prev = btn.innerHTML;
+    btn.classList.add('is-copied');
+    btn.innerHTML = '✅ Copié !';
+    setTimeout(() => {
+      btn.classList.remove('is-copied');
+      btn.innerHTML = prev;
+    }, 1600);
+  };
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    navigator.clipboard.writeText(text).then(done).catch(() => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        done();
+      } catch (_) { /* ignore */ }
+    });
+  }
+};
+
+window.openPmgIoJsonModal = function(actKey, kind) {
+  const lists = [window.pmgTempSubprocesses, window.pmgActivities].filter(Array.isArray);
+  let act = null;
+  for (let i = 0; i < lists.length && !act; i++) {
+    act = lists[i].find(a => a && (a.uniqueId === actKey || a.id === actKey));
+  }
+  if (!act) return;
+
+  let container = document.getElementById('pmgIoJsonModalContainer');
+  if (!container) {
+    container = document.createElement('div');
+    container.id = 'pmgIoJsonModalContainer';
+    document.body.appendChild(container);
+  }
+
+  const isOut = kind === 'outputs';
+  const kindLabel = isOut ? 'outputs mapping' : 'inputs mapping';
+  const badgeColor = isOut ? '#10b981' : '#009cd7';
+  const badgeBg = isOut ? 'rgba(16, 185, 129, 0.12)' : 'rgba(0, 156, 215, 0.12)';
+  const actName = act.name || act.id || 'Sans nom';
+  const actType = act.typeLabel || act.type || 'Activité';
+  const isCall = (act.type || '').toLowerCase() === 'callactivity' || String(actType).toLowerCase().includes('call');
+
+  const introSentence = isCall
+    ? `Ce sont les ${kindLabel} du Call Activity « ${actName} » (${actType}) :`
+    : `Ce sont les ${kindLabel} de l'activité « ${actName} » (${actType}) :`;
+
+  const calledLine = (isCall && act.calledElement)
+    ? `<div style="font-family:var(--font-mono, monospace); font-size:11.5px; color:var(--text-tertiary); margin-top:4px;">Appelle : <strong>${escHtml(act.calledElement)}</strong></div>`
+    : '';
+
+  const list = isOut ? (act.outputs || []) : (act.inputs || []);
+  const mappings = isOut ? (act.outputMappings || []) : (act.inputMappings || []);
+  const jsonText = window.buildPmgIoJsonSkeleton(act, kind);
+  const emptyHint = list.length === 0
+    ? `<div style="margin-top:8px; font-size:12px; color:var(--text-tertiary); font-style:italic;">Aucune variable ${kindLabel} détectée pour cet élément.</div>`
+    : '';
+
+  const nonTrivialMappings = mappings.filter(m => {
+    if (!m || !m.source) return false;
+    const cleanSrc = cleanVarIdentifier(m.source);
+    const cleanTgt = cleanVarIdentifier(m.target);
+    return cleanSrc && cleanSrc !== cleanTgt;
+  });
+
+  const mappingsDetailsHtml = nonTrivialMappings.length > 0
+    ? `<details style="margin-top:12px; border:1px solid var(--border-color, #e2e8f0); border-radius:8px; padding:8px 12px; background:var(--bg-hover, #f8fafc);">
+        <summary style="cursor:pointer; font-size:12px; font-weight:600; color:var(--text-secondary, #475569); user-select:none;">
+          🔎 Voir les expressions FEEL / sources (${nonTrivialMappings.length})
+        </summary>
+        <div style="margin-top:10px; display:flex; flex-direction:column; gap:8px;">
+          ${nonTrivialMappings.map(m => `
+            <div style="font-size:12px;">
+              <div style="font-weight:700; color:var(--brand-primary, #003882); font-family:var(--font-mono, Consolas, monospace); margin-bottom:3px;">${escHtml(m.target || m.formatted)}</div>
+              <pre style="margin:0; padding:8px 10px; border-radius:6px; background:#f1f5f9; color:#1e293b; font-family:var(--font-mono, Consolas, monospace); font-size:11.5px; line-height:1.45; white-space:pre-wrap; word-break:break-word;">${escHtml(m.source)}</pre>
+            </div>
+          `).join('')}
+        </div>
+      </details>`
+    : '';
+
+  container.innerHTML = `
+    <div style="position:fixed; inset:0; background:rgba(15, 23, 42, 0.55); z-index:9999; display:flex; align-items:center; justify-content:center; padding:20px; backdrop-filter:blur(2px);" onclick="if(event.target===this) closePmgIoJsonModal();">
+      <div style="background:var(--bg-card, #ffffff); border:1px solid var(--border-color, #e2e8f0); border-radius:12px; max-width:640px; width:100%; max-height:85vh; display:flex; flex-direction:column; box-shadow:0 20px 50px rgba(0,0,0,0.28); overflow:hidden;">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; padding:16px 20px; border-bottom:1px solid var(--border-color, #e2e8f0);">
+          <div>
+            <div style="display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; color:${badgeColor}; background:${badgeBg}; margin-bottom:6px; text-transform:uppercase;">
+              ${isOut ? '📤 Outputs Mapping (JSON)' : '📥 Inputs Mapping (JSON)'}
+            </div>
+            <div style="font-size:14px; font-weight:600; color:var(--text-primary, #0f172a); line-height:1.4;">
+              ${escHtml(introSentence)}
+            </div>
+            ${calledLine}
+          </div>
+          <button type="button" class="btn-ghost" onclick="closePmgIoJsonModal()" style="font-size:15px; width:32px; height:32px; padding:0; justify-content:center; flex-shrink:0;" aria-label="Fermer">✕</button>
+        </div>
+
+        <div style="padding:16px 20px; overflow-y:auto; flex:1;">
+          <pre id="pmgIoJsonModalCode" style="margin:0; padding:14px 16px; border-radius:8px; background:#0f172a; color:#e2e8f0; font-family:var(--font-mono, Consolas, monospace); font-size:12.5px; line-height:1.55; overflow-x:auto; white-space:pre-wrap; word-break:break-word;">${escHtml(jsonText)}</pre>
+          ${emptyHint}
+          ${mappingsDetailsHtml}
+        </div>
+
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:12px 20px; border-top:1px solid var(--border-color, #e2e8f0); background:var(--bg-hover, #f8fafc);">
+          <span style="font-size:11.5px; color:var(--text-tertiary);">${list.length} variable${list.length > 1 ? 's' : ''}</span>
+          <div style="display:flex; gap:10px; align-items:center;">
+            <button type="button" class="btn-ghost pmg-io-copy-btn" onclick="copyPmgIoJsonPayload(this)">📋 Copier le JSON</button>
+            <button type="button" class="btn-primary" onclick="closePmgIoJsonModal()">Fermer</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+};
 
 // Perform PMG Analysis & Load inputs from storage
 window.analyzePmg = function() {
