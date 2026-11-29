@@ -97,10 +97,13 @@ window.pmgFileName = "";
 window.pmgActivities = [];
 window.pmgProcessDetails = {};
 window.pmgCurrentFileEntries = null;
+window.pmgIsDemoBatch = false;
 window.pmgBatchResult = null;
 window.pmgRootProcesses = [];
 window.pmgExplicitParents = null; // Set of procIds or null
 window.pmgParentFilter = 'all'; // 'all' | procId | 'shared_only'
+window.pmgSelectedProjectId = 'all'; // 'all' | rootProcId
+window.pmgProjectMetadataById = {}; // { [projectId | 'all']: { name, id, owner, exporter, version, platformVersion, badges, defaultFille, desc } }
 window.pmgActivityOrderMode = 'flow'; // 'flow' | 'diagram' | 'level' | 'xml'
 window.pmgUiViewMode = 'order'; // 'order' | 'camunda'
 window.pmgCamundaViewerInstance = null;
@@ -400,25 +403,165 @@ window.hidePmgCamundaView = function() {
   }
 };
 
-window.pmgCamundaPopulateFileSelect = function() {
+window.pmgCamundaSelectedProject = null;
+
+window.pmgCamundaGetProjectFileEntries = function(projectId) {
+  const entries = window.pmgCurrentFileEntries || [];
+  if (!entries.length) return [];
+
+  const batch = window.pmgBatchResult;
+  const roots = (batch && batch.rootProcesses && batch.rootProcesses.length)
+    ? batch.rootProcesses
+    : (batch && batch.rootProcess ? [batch.rootProcess] : []);
+
+  if (!roots.length || !projectId || projectId === '__all__') {
+    return entries.map((e, i) => ({ entry: e, isParent: i === 0 }));
+  }
+
+  const entryByName = new Map();
+  entries.forEach((e) => {
+    const k = e.fileName || e.name || '';
+    if (k && !entryByName.has(k)) entryByName.set(k, e);
+  });
+
+  if (projectId === '__orphans__') {
+    const assigned = new Set();
+    const summaries = (batch && batch.projectSummaries) || [];
+    const catalog = (batch && batch.processCatalog) || null;
+    summaries.forEach((p) => {
+      if (p.fileName) assigned.add(p.fileName);
+      (p.resolvedSubprocessIds || []).forEach((spId) => {
+        const sp = catalog && typeof catalog.get === 'function' ? catalog.get(spId) : null;
+        if (sp && sp.fileName) assigned.add(sp.fileName);
+      });
+    });
+    (batch && batch.structuredActivities || []).forEach((a) => {
+      if (a && a.rootParentId && a.fileName) assigned.add(a.fileName);
+    });
+    return entries
+      .filter((e) => !assigned.has(e.fileName || e.name || ''))
+      .map((e) => ({ entry: e, isParent: false }));
+  }
+
+  const rootProc = roots.find((r) => r && r.id === projectId);
+  if (!rootProc) {
+    return entries.map((e, i) => ({ entry: e, isParent: i === 0 }));
+  }
+
+  const orderedNames = [];
+  const seen = new Set();
+  const addFile = (fn) => {
+    const key = String(fn || '').trim();
+    if (!key || seen.has(key) || !entryByName.has(key)) return;
+    seen.add(key);
+    orderedNames.push(key);
+  };
+
+  // 1. Toujours le fichier du process père en premier
+  if (rootProc.fileName) addFile(rootProc.fileName);
+
+  // 2. Sous-processus résolus de ce projet
+  const summaries = (batch && batch.projectSummaries) || [];
+  const projSummary = summaries.find((p) => p && p.id === projectId);
+  const catalog = (batch && batch.processCatalog) || null;
+  if (projSummary) {
+    if (projSummary.fileName) addFile(projSummary.fileName);
+    (projSummary.resolvedSubprocessIds || []).forEach((spId) => {
+      const sp = catalog && typeof catalog.get === 'function' ? catalog.get(spId) : null;
+      if (sp && sp.fileName) addFile(sp.fileName);
+    });
+  }
+
+  // 3. Fichiers référencés par les activités rattachées à ce projet
+  (batch && batch.structuredActivities || []).forEach((a) => {
+    if (a && a.rootParentId === projectId && a.fileName) addFile(a.fileName);
+  });
+
+  if (!orderedNames.length) {
+    return entries.map((e, i) => ({ entry: e, isParent: i === 0 }));
+  }
+
+  const parentFileName = rootProc.fileName || orderedNames[0];
+  return orderedNames.map((fn) => ({
+    entry: entryByName.get(fn),
+    isParent: fn === parentFileName
+  }));
+};
+
+window.pmgCamundaPopulateProjectSelect = function() {
+  const projSelect = document.getElementById('pmgCamundaProjectSelect');
+  const projGroup = document.getElementById('pmgCamundaProjectGroup');
+  if (!projSelect) return;
+
+  const batch = window.pmgBatchResult;
+  const roots = (batch && batch.rootProcesses && batch.rootProcesses.length)
+    ? batch.rootProcesses
+    : (batch && batch.rootProcess ? [batch.rootProcess] : []);
+
+  projSelect.innerHTML = '';
+
+  if (!roots.length) {
+    if (projGroup) projGroup.style.display = 'none';
+    window.pmgCamundaSelectedProject = null;
+    return;
+  }
+
+  if (projGroup) projGroup.style.display = '';
+
+  // Déterminer le projet par défaut : projet actif sélectionné > filtre parent > précédent choix Camunda > 1er projet
+  let preferredProj = '';
+  const globalSel = window.pmgSelectedProjectId;
+  const parentFilter = window.pmgParentFilter;
+  if (globalSel && globalSel !== 'all' && roots.some((r) => r.id === globalSel)) {
+    preferredProj = globalSel;
+  } else if (parentFilter && parentFilter !== 'all' && parentFilter !== 'shared_only' && roots.some((r) => r.id === parentFilter)) {
+    preferredProj = parentFilter;
+  } else if (window.pmgCamundaSelectedProject && (window.pmgCamundaSelectedProject === '__orphans__' || roots.some((r) => r.id === window.pmgCamundaSelectedProject))) {
+    preferredProj = window.pmgCamundaSelectedProject;
+  } else {
+    preferredProj = roots[0].id;
+  }
+
+  roots.forEach((r, idx) => {
+    const filesForProj = window.pmgCamundaGetProjectFileEntries(r.id);
+    const opt = document.createElement('option');
+    opt.value = r.id;
+    opt.textContent = `P${idx + 1} : ${r.name || r.id} (${filesForProj.length})`;
+    if (r.id === preferredProj) opt.selected = true;
+    projSelect.appendChild(opt);
+  });
+
+  // Ajouter les fichiers orphelins éventuels dans une option dédiée
+  const orphanFiles = window.pmgCamundaGetProjectFileEntries('__orphans__');
+  if (orphanFiles.length > 0) {
+    const opt = document.createElement('option');
+    opt.value = '__orphans__';
+    opt.textContent = `📎 Fichiers non reliés (${orphanFiles.length})`;
+    if (preferredProj === '__orphans__') opt.selected = true;
+    projSelect.appendChild(opt);
+  }
+
+  window.pmgCamundaSelectedProject = projSelect.value || roots[0].id;
+};
+
+window.pmgCamundaOnProjectChange = function() {
+  const projSelect = document.getElementById('pmgCamundaProjectSelect');
+  if (projSelect) {
+    window.pmgCamundaSelectedProject = projSelect.value || null;
+  }
+  // Réinitialiser le fichier sélectionné pour charger par défaut le process père du projet choisi
+  window.pmgCamundaSelectedFile = null;
+  window.pmgCamundaPopulateFileSelect(true);
+  window.pmgCamundaLoadSelectedFile();
+};
+
+window.pmgCamundaPopulateFileSelect = function(forceParentDefault = false) {
   const select = document.getElementById('pmgCamundaFileSelect');
   if (!select) return;
 
+  window.pmgCamundaPopulateProjectSelect();
+
   const entries = window.pmgCurrentFileEntries || [];
-  const prev = window.pmgCamundaSelectedFile || select.value || '';
-
-  // Priorité : fichier du process parent filtré, sinon 1er fichier
-  let preferred = prev;
-  if (!preferred && window.pmgBatchResult && window.pmgBatchResult.rootProcesses) {
-    const parentFilter = window.pmgParentFilter || 'all';
-    const roots = window.pmgBatchResult.rootProcesses;
-    const match = parentFilter !== 'all' && parentFilter !== 'shared_only'
-      ? roots.find((r) => r.id === parentFilter)
-      : roots[0];
-    if (match && match.fileName) preferred = match.fileName;
-  }
-  if (!preferred && entries[0]) preferred = entries[0].fileName;
-
   select.innerHTML = '';
   if (!entries.length) {
     select.innerHTML = '<option value="">Aucun fichier BPMN importé</option>';
@@ -426,14 +569,24 @@ window.pmgCamundaPopulateFileSelect = function() {
     return;
   }
 
-  entries.forEach((entry) => {
+  const scopedItems = window.pmgCamundaGetProjectFileEntries(window.pmgCamundaSelectedProject);
+  const items = scopedItems.length ? scopedItems : entries.map((e, i) => ({ entry: e, isParent: i === 0 }));
+
+  const prev = forceParentDefault ? '' : (window.pmgCamundaSelectedFile || select.value || '');
+  const hasPrevInScope = prev && items.some((it) => it.entry && it.entry.fileName === prev);
+  const parentItem = items.find((it) => it.isParent) || items[0];
+  const preferred = hasPrevInScope ? prev : (parentItem && parentItem.entry ? parentItem.entry.fileName : '');
+
+  items.forEach(({ entry, isParent }) => {
+    if (!entry) return;
     const opt = document.createElement('option');
     opt.value = entry.fileName;
-    opt.textContent = entry.fileName;
+    opt.textContent = isParent ? `🏛️ [Père] ${entry.fileName}` : `📄 ${entry.fileName}`;
     if (entry.fileName === preferred) opt.selected = true;
     select.appendChild(opt);
   });
-  window.pmgCamundaSelectedFile = select.value || preferred || entries[0].fileName;
+
+  window.pmgCamundaSelectedFile = select.value || preferred || (items[0] && items[0].entry ? items[0].entry.fileName : null);
 };
 
 window.pmgCamundaGetViewerCtor = function() {
@@ -522,39 +675,52 @@ window.renderPmgParentProcessModalContent = function() {
     return;
   }
 
-  const roots = new Set((batch.rootProcesses || []).map(r => r.id));
+  const rootList = batch.rootProcesses || [];
+  const rootOrder = new Map(rootList.map((r, i) => [r.id, i]));
   const shared = batch.sharedSubprocesses || [];
   const sharedMap = new Map(shared.map(s => [s.processId, s]));
+
+  // Trier : 1) Processus parents sélectionnés (P1, P2, P3...) en tout premier,
+  //         2) Sous-processus partagés, 3) Sous-processus dédiés par nom
+  const sortedEntries = Array.from(batch.processCatalog.entries()).sort(([idA, procA], [idB, procB]) => {
+    const isRootA = rootOrder.has(idA);
+    const isRootB = rootOrder.has(idB);
+    if (isRootA && isRootB) return rootOrder.get(idA) - rootOrder.get(idB);
+    if (isRootA !== isRootB) return isRootA ? -1 : 1;
+
+    const isSharedA = sharedMap.has(idA);
+    const isSharedB = sharedMap.has(idB);
+    if (isSharedA !== isSharedB) return isSharedA ? -1 : 1;
+
+    return String(procA.name || idA).localeCompare(String(procB.name || idB), 'fr', { sensitivity: 'base' });
+  });
 
   let rowsHtml = '';
   let parentIndex = 1;
 
-  for (const [procId, proc] of batch.processCatalog.entries()) {
-    const isRoot = roots.has(procId);
+  for (const [procId, proc] of sortedEntries) {
+    const isRoot = rootOrder.has(procId);
     const sharedInfo = sharedMap.get(procId);
     const actCount = proc.activities ? proc.activities.length : 0;
     
     let statusBadge = '';
     if (isRoot) {
-      statusBadge = `<span style="background:rgba(99, 102, 241, 0.15); color:#6366f1; border:1px solid rgba(99, 102, 241, 0.3); padding:3px 10px; border-radius:12px; font-size:11px; font-weight:700;">🌟 Processus Parent (P${parentIndex++})</span>`;
+      statusBadge = `<span style="display:inline-block; background:rgba(99, 102, 241, 0.15); color:#6366f1; border:1px solid rgba(99, 102, 241, 0.3); padding:3px 10px; border-radius:12px; font-size:11px; font-weight:700; line-height:1.35;">🌟 Processus Parent (P${parentIndex++})</span>`;
     } else if (sharedInfo) {
-      statusBadge = `<span class="pmg-shared-pill">🔗 Sous-processus Partagé (${sharedInfo.callerCount} appelants : ${escHtml(sharedInfo.sharedParentNames.join(', '))})</span>`;
+      statusBadge = `<span class="pmg-shared-pill" style="display:inline-block; white-space:normal; line-height:1.35;">🔗 Sous-processus Partagé (${sharedInfo.callerCount} appelants : ${escHtml(sharedInfo.sharedParentNames.join(', '))})</span>`;
     } else {
       const callerNames = (proc.callers || []).map(c => c.callerProcName || c.callerProcId).join(', ') || 'Call Activity';
-      statusBadge = `<span style="background:rgba(59, 130, 246, 0.12); color:var(--brand-primary); padding:3px 8px; border-radius:12px; font-size:11px; font-weight:600;">📁 Sous-processus dédié (Appelé par : ${escHtml(callerNames)})</span>`;
+      statusBadge = `<span style="display:inline-block; background:rgba(59, 130, 246, 0.12); color:var(--brand-primary); padding:3px 8px; border-radius:12px; font-size:11px; font-weight:600; line-height:1.35;">📁 Sous-processus dédié (Appelé par : ${escHtml(callerNames)})</span>`;
     }
 
     rowsHtml += `
-      <tr style="border-bottom:1px solid var(--border-color);">
+      <tr style="border-bottom:1px solid var(--border-color);${isRoot ? ' background:rgba(99, 102, 241, 0.04);' : ''}">
         <td style="padding:12px 10px; text-align:center;">
           <input type="checkbox" class="pmg-parent-select-cb" data-proc-id="${escAttr(procId)}" ${isRoot ? 'checked' : ''} style="transform:scale(1.25); cursor:pointer;">
         </td>
         <td style="padding:12px 10px;">
           <strong style="color:var(--text-primary); font-size:13px;">${escHtml(proc.name)}</strong>
           <div style="font-size:11px; color:var(--text-tertiary); font-family:var(--font-mono); margin-top:2px;">ID: <code>${escHtml(procId)}</code></div>
-        </td>
-        <td style="padding:12px 10px; font-size:11.5px; color:var(--text-secondary);">
-          📄 ${escHtml(proc.fileName || 'diagramme.bpmn')}
         </td>
         <td style="padding:12px 10px; text-align:center;">
           <span style="font-weight:700; color:var(--ok); font-size:12.5px; background:rgba(16, 185, 129, 0.1); padding:2px 8px; border-radius:10px;">${actCount}</span>
@@ -575,11 +741,10 @@ window.renderPmgParentProcessModalContent = function() {
       <table style="width:100%; font-size:12px; border-collapse:collapse;">
         <thead>
           <tr style="background:var(--bg-card); border-bottom:1px solid var(--border-color); text-align:left;">
-            <th style="padding:10px; width:55px; text-align:center;">Parent ?</th>
-            <th style="padding:10px;">Nom &amp; ID du Processus</th>
-            <th style="padding:10px; width:170px;">Fichier source</th>
+            <th style="padding:10px; width:46px; text-align:center;"></th>
+            <th style="padding:10px;">Nom du parent</th>
             <th style="padding:10px; width:90px; text-align:center;">Activités</th>
-            <th style="padding:10px; width:260px;">Statut / Dépendances</th>
+            <th style="padding:10px;">Statut / Dépendances</th>
           </tr>
         </thead>
         <tbody>
@@ -643,7 +808,18 @@ window.renderPmgParentFilterBar = function() {
   
   if (badge) {
     const pLabel = roots.map((r, i) => `P${i + 1}`).join(', ');
-    badge.textContent = `${roots.length} Parent${roots.length > 1 ? 's' : ''} (${pLabel}) • ${shared.length} partagé${shared.length > 1 ? 's' : ''}`;
+    badge.classList.add('pmg-parent-count-badge-btn');
+    badge.setAttribute('role', 'button');
+    badge.setAttribute('tabindex', '0');
+    badge.title = 'Cliquer pour ouvrir le guide explicatif des processus parents & sous-processus partagés';
+    badge.onclick = () => window.openPmgSharedGuideModal('overview');
+    badge.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        window.openPmgSharedGuideModal('overview');
+      }
+    };
+    badge.innerHTML = `${roots.length} Parent${roots.length > 1 ? 's' : ''} (${pLabel}) • ${shared.length} sous-processus partagé${shared.length > 1 ? 's' : ''} <span class="pmg-guide-info-dot" aria-hidden="true">i</span>`;
   }
 
   const currentFilter = window.pmgParentFilter || 'all';
@@ -668,8 +844,9 @@ window.renderPmgParentFilterBar = function() {
     const sharedActs = allActs.filter(a => a.isSharedSubprocess);
     const isAct = currentFilter === 'shared_only';
     html += `
-      <button class="pmg-filter-chip ${isAct ? 'active' : ''}" style="${isAct ? '' : 'color:#db2777; border-color:rgba(236, 72, 153, 0.4);'}" onclick="setPmgParentFilter('shared_only')">
-        🔗 Sous-processus Partagés (${sharedActs.length})
+      <button class="pmg-filter-chip ${isAct ? 'active' : ''}" style="display:inline-flex; align-items:center; ${isAct ? '' : 'color:#db2777; border-color:rgba(236, 72, 153, 0.4);'}" onclick="setPmgParentFilter('shared_only')" title="Filtrer l'arborescence sur les ${sharedActs.length} activités issues des ${shared.length} sous-processus partagés">
+        <span>🔗 Sous-processus Partagés (${sharedActs.length} act.)</span>
+        <span role="button" tabindex="0" class="pmg-shared-chip-guide-btn" onclick="event.stopPropagation(); openPmgSharedGuideModal('activities');" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();event.stopPropagation();openPmgSharedGuideModal('activities');}" title="Comprendre ce que signifie ce chiffre (${shared.length} sous-processus → ${sharedActs.length} activités)">i</span>
       </button>
     `;
   }
@@ -677,16 +854,179 @@ window.renderPmgParentFilterBar = function() {
   container.innerHTML = html;
 };
 
+window.closePmgSharedGuideModal = function() {
+  const existing = document.getElementById('pmgSharedGuideModalContainer');
+  if (existing) existing.remove();
+  if (window._pmgSharedGuideEscHandler) {
+    document.removeEventListener('keydown', window._pmgSharedGuideEscHandler);
+    window._pmgSharedGuideEscHandler = null;
+  }
+};
+
+window.openPmgSharedGuideModal = function(focusMode = 'overview') {
+  window.closePmgSharedGuideModal();
+
+  const batch = window.pmgBatchResult || {};
+  const roots = batch.rootProcesses || [];
+  const shared = batch.sharedSubprocesses || [];
+  const catalog = batch.processCatalog || null;
+  const allActs = window.pmgTempSubprocesses || window.pmgActivities || [];
+  const sharedActs = allActs.filter(a => a && a.isSharedSubprocess);
+
+  // Compter les activités extraites dans l'arborescence par sous-processus partagé
+  const actsCountBySharedProc = new Map();
+  sharedActs.forEach(a => {
+    const pid = a.parentProcessId || a.calledElement || '';
+    if (pid) actsCountBySharedProc.set(pid, (actsCountBySharedProc.get(pid) || 0) + 1);
+  });
+
+  const sharedRowsData = shared.map(s => {
+    const procData = catalog && typeof catalog.get === 'function' ? catalog.get(s.processId) : null;
+    const displayName = s.processName || (procData && procData.name) || s.name || s.processId;
+    const modelActsCount = procData && Array.isArray(procData.activities) ? procData.activities.length : 0;
+    const callerCount = s.callerCount || (s.callers ? s.callers.length : 2);
+    const treeActsCount = actsCountBySharedProc.get(s.processId) || 0;
+    return { s, displayName, modelActsCount, callerCount, treeActsCount };
+  });
+
+  const exampleRow = sharedRowsData.find(r => r.modelActsCount > 0 && r.treeActsCount > 0) || sharedRowsData[0] || null;
+  const exampleTextCard1 = exampleRow
+    ? `<div style="margin-top:6px; font-size:11px; color:#4f46e5; background:rgba(99, 102, 241, 0.08); padding:5px 8px; border-radius:6px;">Ex. : <strong>${escHtml(exampleRow.displayName)}</strong> (${exampleRow.modelActsCount} activités) est appelé <strong>${exampleRow.callerCount} fois</strong>.</div>`
+    : '';
+  const exampleTextCard2 = exampleRow
+    ? `<div style="margin-top:6px; font-size:11px; color:#be185d; background:rgba(236, 72, 153, 0.08); padding:5px 8px; border-radius:6px;">Ex. : ${exampleRow.modelActsCount} act. × ${exampleRow.callerCount} appels = <strong>${exampleRow.treeActsCount}</strong>. Somme des ${shared.length} lignes = <strong>${sharedActs.length}</strong>.</div>`
+    : '';
+
+  const rowsHtml = sharedRowsData.length > 0
+    ? sharedRowsData.map(({ s, displayName, modelActsCount, callerCount, treeActsCount }) => {
+        const callersList = (s.sharedParentNames && s.sharedParentNames.length)
+          ? s.sharedParentNames.map(n => `<span style="display:inline-block; margin:2px 4px 2px 0; padding:2px 8px; border-radius:999px; font-size:11px; background:rgba(99, 102, 241, 0.1); color:#4f46e5; border:1px solid rgba(99, 102, 241, 0.22);">${escHtml(n)}</span>`).join('')
+          : '<span style="color:var(--text-tertiary);">Plusieurs appelants</span>';
+        const formulaSub = modelActsCount > 0
+          ? `<div style="font-size:10.5px; color:var(--text-tertiary); margin-top:3px; white-space:nowrap;">${modelActsCount} × ${callerCount} appels</div>`
+          : '';
+        return `
+          <tr style="border-bottom:1px solid var(--border-color);">
+            <td style="padding:10px 12px;">
+              <strong style="color:var(--text-primary); font-size:12.5px;">${escHtml(displayName)}</strong>
+            </td>
+            <td style="padding:10px 12px;">
+              <div style="font-size:11px; font-weight:700; color:#be185d; margin-bottom:3px;">${callerCount} appel${callerCount > 1 ? 's' : ''}</div>
+              <div>${callersList}</div>
+            </td>
+            <td style="padding:10px 12px; text-align:center;">
+              <span style="font-weight:700; color:var(--ok); font-size:12px; background:rgba(16, 185, 129, 0.1); padding:3px 10px; border-radius:999px;">${treeActsCount}</span>
+              ${formulaSub}
+            </td>
+          </tr>
+        `;
+      }).join('')
+    : `<tr><td colspan="3" style="padding:18px; text-align:center; color:var(--text-tertiary); font-size:12px;">Aucun sous-processus partagé détecté dans les projets actuellement importés.</td></tr>`;
+
+  const totalFooterHtml = sharedRowsData.length > 0
+    ? `<tfoot>
+        <tr style="background:rgba(15, 23, 42, 0.03); border-top:1px solid var(--border-color); font-weight:700;">
+          <td colspan="2" style="padding:9px 12px; font-size:12px; color:var(--text-primary);">Total (${shared.length} sous-processus partagés)</td>
+          <td style="padding:9px 12px; text-align:center; font-size:12.5px; color:#db2777;">${sharedActs.length} act.</td>
+        </tr>
+      </tfoot>`
+    : '';
+
+  const host = document.createElement('div');
+  host.id = 'pmgSharedGuideModalContainer';
+  host.className = 'pmg-shared-guide-backdrop';
+  host.onclick = (e) => {
+    if (e.target === host) window.closePmgSharedGuideModal();
+  };
+
+  host.innerHTML = `
+    <div class="pmg-shared-guide-dialog" role="dialog" aria-modal="true" aria-labelledby="pmgSharedGuideTitle">
+      <div class="pmg-shared-guide-header">
+        <div>
+          <div id="pmgSharedGuideTitle" style="font-size:15px; font-weight:800; color:var(--text-primary);">
+            🔗 Guide : Sous-processus Partagés (${roots.length} projet${roots.length > 1 ? 's' : ''} analysé${roots.length > 1 ? 's' : ''})
+          </div>
+          <div style="font-size:12px; color:var(--text-secondary); margin-top:3px;">
+            D'où viennent les chiffres <strong>${shared.length}</strong> et <strong>${sharedActs.length}</strong> dans votre import ?
+          </div>
+        </div>
+        <button type="button" class="btn-ghost" style="padding:4px 9px; font-size:14px; line-height:1;" onclick="closePmgSharedGuideModal()" aria-label="Fermer">✕</button>
+      </div>
+
+      <div class="pmg-shared-guide-body">
+        <div class="pmg-shared-guide-cards">
+          <div class="pmg-shared-guide-card ${focusMode === 'overview' ? 'is-highlighted' : ''}">
+            <div class="pmg-shared-guide-card-num" style="color:#6366f1;">${shared.length}</div>
+            <div class="pmg-shared-guide-card-title">Sous-processus BPMN réutilisés</div>
+            <div class="pmg-shared-guide-card-desc">
+              Ce sont les <strong>${shared.length} fichiers/sous-processus distincts</strong> qui sont appelés <strong>au moins 2 fois</strong> dans vos ${roots.length} projets (listés dans le tableau ci-dessous).
+            </div>
+            ${exampleTextCard1}
+          </div>
+
+          <div class="pmg-shared-guide-card ${focusMode === 'activities' ? 'is-highlighted' : ''}">
+            <div class="pmg-shared-guide-card-num" style="color:#db2777;">${sharedActs.length}</div>
+            <div class="pmg-shared-guide-card-title">Total d'activités dans l'arbre</div>
+            <div class="pmg-shared-guide-card-desc">
+              À chaque appel d'un sous-processus partagé, ses activités sont déployées dans l'arborescence. <strong>${sharedActs.length}</strong> est la somme de toutes ces activités (sur ${allActs.length} au total).
+            </div>
+            ${exampleTextCard2}
+          </div>
+        </div>
+
+        <div>
+          <div style="font-size:12.5px; font-weight:700; color:var(--text-primary); margin-bottom:8px;">
+            📋 Détail des ${shared.length} sous-processus partagés détectés dans votre import
+          </div>
+          <div style="border:1px solid var(--border-color); border-radius:8px; overflow-x:auto; background:var(--bg-card);">
+            <table style="width:100%; border-collapse:collapse; font-size:12px;">
+              <thead>
+                <tr style="background:rgba(15, 23, 42, 0.03); border-bottom:1px solid var(--border-color); text-align:left;">
+                  <th style="padding:9px 12px; white-space:normal;">Sous-processus partagé</th>
+                  <th style="padding:9px 12px; white-space:normal;">Appelé par</th>
+                  <th style="padding:9px 12px; width:135px; text-align:center; white-space:normal;">Activités</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${rowsHtml}
+              </tbody>
+              ${totalFooterHtml}
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="pmg-shared-guide-footer">
+        <div style="font-size:11.5px; color:var(--text-tertiary);">
+          💡 Astuce : cliquez sur le filtre rose <strong>🔗 Sous-processus Partagés</strong> pour isoler ces activités dans l'arbre.
+        </div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          ${shared.length > 0 ? `<button type="button" class="btn-primary" style="padding:7px 14px; font-size:12px;" onclick="setPmgParentFilter('shared_only'); closePmgSharedGuideModal();">🔗 Voir les ${sharedActs.length} activités dans l'arbre</button>` : ''}
+          <button type="button" class="btn-ghost" style="padding:7px 14px; font-size:12px;" onclick="closePmgSharedGuideModal()">Fermer</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.body.appendChild(host);
+  window._pmgSharedGuideEscHandler = (e) => {
+    if (e.key === 'Escape') window.closePmgSharedGuideModal();
+  };
+  document.addEventListener('keydown', window._pmgSharedGuideEscHandler);
+};
+
 window.setPmgParentFilter = function(filterVal) {
   window.pmgParentFilter = filterVal;
   window.renderPmgParentFilterBar();
   if (window.pmgUiViewMode === 'camunda') {
+    window.pmgCamundaSelectedProject = (filterVal && filterVal !== 'all' && filterVal !== 'shared_only') ? filterVal : null;
     window.pmgCamundaSelectedFile = null;
-    window.pmgCamundaPopulateFileSelect();
+    window.pmgCamundaPopulateFileSelect(true);
     window.pmgCamundaLoadSelectedFile();
   } else {
     if (window.renderPmgVisualTree) window.renderPmgVisualTree();
   }
+  if (window.renderPmgStep2Kpis) window.renderPmgStep2Kpis();
   if (window.renderPmgStep2ManualTable) window.renderPmgStep2ManualTable();
 };
 
@@ -1057,10 +1397,13 @@ window.performPmgStateReset = function() {
   window.pmgActivities = [];
   window.pmgProcessDetails = {};
   window.pmgCurrentFileEntries = null;
+  window.pmgIsDemoBatch = false;
   window.pmgBatchResult = null;
   window.pmgRootProcesses = [];
   window.pmgExplicitParents = null;
   window.pmgParentFilter = 'all';
+  window.pmgSelectedProjectId = 'all';
+  window.pmgProjectMetadataById = {};
   window.pmgSharedSubprocesses = [];
   window.pmgUploadedFiles = { step1: null, step2: null, step3: null, step4: null, bulk: null };
   window.pmgActiveStep = 1;
@@ -1115,7 +1458,7 @@ window.performPmgStateReset = function() {
     pmgProcessVersionStep: '',
     pmgPlatformVersionStep: '',
     pmgProjectBadgesStep: '',
-    pmgDefaultProcessFilleStep: 'NA',
+    pmgDefaultProcessFilleStep: '',
     pmgProcessDescStep: '',
     pmgProcessName: '',
     pmgProcessId: '',
@@ -1186,16 +1529,38 @@ window.performPmgStateReset = function() {
 
 window.syncPmgStep1Metadata = function() {
   window.pmgProcessDetails = {
-    name: document.getElementById('pmgProcessNameStep')?.value || 'Lancement projet',
-    id: document.getElementById('pmgProcessIdStep')?.value || 'lancement-projet',
-    owner: document.getElementById('pmgProcessOwnerStep')?.value || 'Direction Métier',
-    exporter: document.getElementById('pmgExporterStep')?.value || 'Équipe PMG / Modélisateur',
-    version: document.getElementById('pmgProcessVersionStep')?.value || 'v1.0.0',
-    platformVersion: document.getElementById('pmgPlatformVersionStep')?.value || '',
-    badges: document.getElementById('pmgProjectBadgesStep')?.value || 'CDD / CPE / SGP / SP0 / DMN',
-    defaultFille: document.getElementById('pmgDefaultProcessFilleStep')?.value || 'NA',
-    desc: document.getElementById('pmgProcessDescStep')?.value || ''
+    name: (document.getElementById('pmgProcessNameStep')?.value || '').trim(),
+    id: (document.getElementById('pmgProcessIdStep')?.value || '').trim(),
+    owner: (document.getElementById('pmgProcessOwnerStep')?.value || '').trim(),
+    exporter: (document.getElementById('pmgExporterStep')?.value || '').trim(),
+    version: (document.getElementById('pmgProcessVersionStep')?.value || '').trim(),
+    platformVersion: (document.getElementById('pmgPlatformVersionStep')?.value || '').trim(),
+    badges: (document.getElementById('pmgProjectBadgesStep')?.value || '').trim(),
+    defaultFille: (document.getElementById('pmgDefaultProcessFilleStep')?.value || '').trim(),
+    desc: (document.getElementById('pmgProcessDescStep')?.value || '').trim()
   };
+
+  // Mémoriser les métadonnées spécifiquement pour le projet actif
+  if (!window.pmgProjectMetadataById || typeof window.pmgProjectMetadataById !== 'object') {
+    window.pmgProjectMetadataById = {};
+  }
+  const activeProjKey = window.pmgSelectedProjectId || 'all';
+  window.pmgProjectMetadataById[activeProjKey] = { ...window.pmgProcessDetails };
+
+  [
+    ['pmgProcessNameStep', window.pmgProcessDetails.name],
+    ['pmgProcessIdStep', window.pmgProcessDetails.id],
+    ['pmgProcessOwnerStep', window.pmgProcessDetails.owner],
+    ['pmgExporterStep', window.pmgProcessDetails.exporter],
+    ['pmgProcessVersionStep', window.pmgProcessDetails.version],
+    ['pmgPlatformVersionStep', window.pmgProcessDetails.platformVersion],
+    ['pmgProjectBadgesStep', window.pmgProcessDetails.badges],
+    ['pmgDefaultProcessFilleStep', window.pmgProcessDetails.defaultFille],
+    ['pmgProcessDescStep', window.pmgProcessDetails.desc]
+  ].forEach(([elId, val]) => {
+    const el = document.getElementById(elId);
+    if (el) el.title = val || '';
+  });
 
   if (document.getElementById('pmgProcessName')) document.getElementById('pmgProcessName').value = window.pmgProcessDetails.name;
   if (document.getElementById('pmgProcessId')) document.getElementById('pmgProcessId').value = window.pmgProcessDetails.id;
@@ -1205,6 +1570,9 @@ window.syncPmgStep1Metadata = function() {
   if (document.getElementById('pmgPlatformVersion')) document.getElementById('pmgPlatformVersion').value = window.pmgProcessDetails.platformVersion || '';
   if (document.getElementById('pmgProcessDesc')) document.getElementById('pmgProcessDesc').value = window.pmgProcessDetails.desc;
 
+  if (typeof window.renderPmgStep1Kpis === 'function') {
+    window.renderPmgStep1Kpis();
+  }
   window.savePmgStateToLocalStorage();
 };
 
@@ -2111,12 +2479,103 @@ window.getPmgActorEntityOptions = function() {
   });
 };
 
+window.pmgUgMapSelectedProjects = null; // null = tous les projets, sinon Set<rootProcId>
+
+window._isPmgActivityInUgMapScope = function(act) {
+  if (!window.pmgUgMapSelectedProjects || window.pmgUgMapSelectedProjects.size === 0) return true;
+  return Boolean(act && act.rootParentId && window.pmgUgMapSelectedProjects.has(act.rootParentId));
+};
+
+window.togglePmgUgMapProject = function(projId) {
+  const batch = window.pmgBatchResult || {};
+  const roots = (batch.rootProcesses && batch.rootProcesses.length)
+    ? batch.rootProcesses
+    : (batch.rootProcess ? [batch.rootProcess] : []);
+
+  if (!projId || projId === 'all') {
+    window.pmgUgMapSelectedProjects = null;
+  } else {
+    if (!window.pmgUgMapSelectedProjects) {
+      window.pmgUgMapSelectedProjects = new Set([projId]);
+    } else {
+      if (window.pmgUgMapSelectedProjects.has(projId)) {
+        window.pmgUgMapSelectedProjects.delete(projId);
+      } else {
+        window.pmgUgMapSelectedProjects.add(projId);
+      }
+      if (window.pmgUgMapSelectedProjects.size === 0 || (roots.length > 0 && window.pmgUgMapSelectedProjects.size >= roots.length)) {
+        window.pmgUgMapSelectedProjects = null;
+      }
+    }
+  }
+  window.renderPmgUserGroupMappingContent();
+};
+
 window.renderPmgUserGroupMappingContent = function() {
   const container = document.getElementById('pmgUserGroupMappingModalBody');
   if (!container) return;
 
-  const activities = window.pmgTempSubprocesses || window.pmgActivities || [];
-  
+  const allActivities = window.pmgTempSubprocesses || window.pmgActivities || [];
+  const batch = window.pmgBatchResult || {};
+  const roots = (batch.rootProcesses && batch.rootProcesses.length)
+    ? batch.rootProcesses
+    : (batch.rootProcess ? [batch.rootProcess] : []);
+
+  // Nettoyer les éventuels IDs obsolètes dans la sélection
+  if (window.pmgUgMapSelectedProjects && roots.length > 0) {
+    const validIds = new Set(roots.map(r => r && r.id).filter(Boolean));
+    Array.from(window.pmgUgMapSelectedProjects).forEach(id => {
+      if (!validIds.has(id)) window.pmgUgMapSelectedProjects.delete(id);
+    });
+    if (window.pmgUgMapSelectedProjects.size === 0) window.pmgUgMapSelectedProjects = null;
+  }
+
+  // Construire la barre de sélection de projet(s)
+  let scopeBarHtml = '';
+  if (roots.length > 0) {
+    const isAllSelected = !window.pmgUgMapSelectedProjects;
+    const totalUserTasksWithGroup = allActivities.filter(a => (a.type || '').toLowerCase().includes('user') && (a.userGroup || '').trim().length > 0).length;
+    const projChipsHtml = roots.map((r, idx) => {
+      const cnt = allActivities.filter(a => a && a.rootParentId === r.id && (a.type || '').toLowerCase().includes('user') && (a.userGroup || '').trim().length > 0).length;
+      const isAct = !isAllSelected && window.pmgUgMapSelectedProjects.has(r.id);
+      return `<button type="button" class="pmg-filter-chip ${isAct ? 'active' : ''}" onclick="togglePmgUgMapProject('${escAttr(r.id)}')" title="Cliquer pour inclure / exclure ce projet">
+        ${isAct ? '✓ ' : ''}🏛️ P${idx + 1} : ${escHtml(r.name || r.id)} (${cnt})
+      </button>`;
+    }).join('');
+
+    const scopeSummary = isAllSelected
+      ? `Tous les projets (${roots.length})`
+      : `${window.pmgUgMapSelectedProjects.size} projet${window.pmgUgMapSelectedProjects.size > 1 ? 's' : ''} sélectionné${window.pmgUgMapSelectedProjects.size > 1 ? 's' : ''} (sélection multiple possible)`;
+
+    scopeBarHtml = `
+      <div class="pmg-ugmap-scope-bar">
+        <div class="pmg-ugmap-scope-title">
+          <span>🎯 Périmètre d'application (Projets) :</span>
+          <span style="font-size:11px; font-weight:600; color:var(--brand-primary);">${escHtml(scopeSummary)}</span>
+        </div>
+        <div class="pmg-ugmap-scope-chips">
+          <button type="button" class="pmg-filter-chip ${isAllSelected ? 'active' : ''}" onclick="togglePmgUgMapProject('all')">
+            🌐 Tous les projets (${totalUserTasksWithGroup})
+          </button>
+          ${projChipsHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  // Mettre à jour le libellé du bouton Appliquer selon le périmètre choisi
+  const applyBtn = document.getElementById('btnApplyPmgUgMapping');
+  if (applyBtn) {
+    if (!window.pmgUgMapSelectedProjects) {
+      applyBtn.textContent = '🚀 Appliquer le Mappage à Toutes les User Tasks';
+    } else {
+      const n = window.pmgUgMapSelectedProjects.size;
+      applyBtn.textContent = `🚀 Appliquer aux User Tasks (${n} projet${n > 1 ? 's' : ''})`;
+    }
+  }
+
+  const activities = allActivities.filter(a => window._isPmgActivityInUgMapScope(a));
+
   // 1. Collect distinct candidateGroups + acteurs couleurs (entity) associés
   const groupStats = new Map(); // groupName -> { count, associatedLanes, sampleActs, candidateDisplay, candidateEditable }
 
@@ -2148,7 +2607,7 @@ window.renderPmgUserGroupMappingContent = function() {
   });
 
   if (groupStats.size === 0) {
-    container.innerHTML = '<div style="padding:25px; text-align:center; color:var(--text-tertiary); font-size:12.5px;">⚠️ Aucun groupe candidat (camunda:candidateGroups / zeebe:assignmentDefinition) n\'a été trouvé sur les User Tasks du lot BPMN.</div>';
+    container.innerHTML = scopeBarHtml + '<div style="padding:25px; text-align:center; color:var(--text-tertiary); font-size:12.5px;">⚠️ Aucun groupe candidat (camunda:candidateGroups / zeebe:assignmentDefinition) n\'a été trouvé sur les User Tasks du périmètre sélectionné.</div>';
     return;
   }
 
@@ -2196,14 +2655,14 @@ window.renderPmgUserGroupMappingContent = function() {
           <code class="pmg-ugmap-cand" title="Valeur camunda:candidateGroups / zeebe:assignmentDefinition">${escHtml(st.candidateDisplay)}</code>
         </td>
         <td>
-          ${window.pmgEditableField(`<input type="text" id="pmgMappedEntity_${rowIdx}" class="pmg-ugmap-input" value="${escAttr(currentMapped)}" placeholder="Ex: CDD, OPS, Direction Métier..." readonly onblur="lockPmgEditableField(this)" onchange="savePmgSingleGroupMapping('${gNameJs}', this.value)" oninput="savePmgSingleGroupMapping('${gNameJs}', this.value)">`)}
+          ${window.pmgEditableField(`<input type="text" id="pmgMappedEntity_${rowIdx}" class="pmg-ugmap-input" value="${escAttr(currentMapped)}" readonly onblur="lockPmgEditableField(this)" onchange="savePmgSingleGroupMapping('${gNameJs}', this.value)" oninput="savePmgSingleGroupMapping('${gNameJs}', this.value)">`)}
         </td>
       </tr>
     `;
     rowIdx++;
   });
 
-  container.innerHTML = `
+  container.innerHTML = scopeBarHtml + `
     <div class="pmg-ugmap-table-wrap">
       <table class="pmg-ugmap-table">
         <colgroup>
@@ -2240,6 +2699,7 @@ window.syncPmgMappedEntityToActivities = function(groupName, entityVal) {
     if (!Array.isArray(list)) return 0;
     let n = 0;
     list.forEach((act, idx) => {
+      if (!window._isPmgActivityInUgMapScope(act)) return;
       const isUser = (act.type || '').toLowerCase().includes('user');
       if (!isUser || (act.userGroup || '').trim() !== groupName) return;
       act.entity = newEntity;
@@ -2279,6 +2739,7 @@ window.applyPmgUserGroupMappings = function() {
   let updatedCount = 0;
 
   activities.forEach((act, idx) => {
+    if (!window._isPmgActivityInUgMapScope(act)) return;
     const isUser = (act.type || '').toLowerCase().includes('user');
     if (isUser && act.userGroup && act.userGroup.trim().length > 0) {
       const gName = act.userGroup.trim();
@@ -2301,6 +2762,7 @@ window.applyPmgUserGroupMappings = function() {
   // Sync aussi pmgActivities si distinct
   if (window.pmgActivities && window.pmgActivities !== activities) {
     window.pmgActivities.forEach(act => {
+      if (!window._isPmgActivityInUgMapScope(act)) return;
       const isUser = (act.type || '').toLowerCase().includes('user');
       if (!isUser || !act.userGroup) return;
       const mapping = window.pmgUserGroupMappings[act.userGroup.trim()];
@@ -2319,8 +2781,12 @@ window.applyPmgUserGroupMappings = function() {
   if (window.renderPmgStep2ManualTable) window.renderPmgStep2ManualTable();
   if (window.renderPmgStep3ManualTable) window.renderPmgStep3ManualTable();
   if (window.renderPmgStep3Kpis) window.renderPmgStep3Kpis();
+  if (window.savePmgStateToLocalStorage) window.savePmgStateToLocalStorage();
   window.closePmgUserGroupMappingModal();
-  alert(`📌 Mappage appliqué avec succès : ${updatedCount} tâche(s) utilisateur(s) mise(s) à jour (Acteur / Entité). Les groupes candidats sont conservés.`);
+  const scopeMsg = window.pmgUgMapSelectedProjects
+    ? ` sur ${window.pmgUgMapSelectedProjects.size} projet(s) sélectionné(s)`
+    : ' sur tous les projets';
+  alert(`📌 Mappage appliqué avec succès${scopeMsg} : ${updatedCount} tâche(s) utilisateur(s) mise(s) à jour (Acteur / Entité). Les groupes candidats sont conservés.`);
 };
 
 
@@ -2331,7 +2797,7 @@ window.applyPmgUserGroupMappings = function() {
 window.pmgColFilters = {
   step3: { act: '', type: 'all', parent: '', entity: 'all', groupStatus: 'all', groupText: '', preset: null },
   step4: { act: '', type: 'all', parent: '', inStatus: 'all', inText: '', outStatus: 'all', outText: '', preset: null },
-  step5: { act: '', parent: '', mode: 'all', case: '', comment: '', preset: null }
+  step5: { act: '', parent: '', mode: 'all', case: '', caseCount: '', comment: '', preset: null }
 };
 
 /**
@@ -2464,8 +2930,14 @@ window.syncPmgStepActivityField = function(actId, field, val) {
       if (field === 'userGroup') act.userGroupWarning = !(act.userGroup || '').trim();
     });
   });
+  if ((field === 'entity' || field === 'userGroup') && typeof window.renderPmgStep3Kpis === 'function') {
+    try { window.renderPmgStep3Kpis(); } catch (_) { /* ignore */ }
+  }
   if ((field === 'inputs' || field === 'outputs') && typeof window.renderPmgStep4Kpis === 'function') {
     try { window.renderPmgStep4Kpis(); } catch (_) { /* ignore */ }
+  }
+  if ((field === 'comment' || field === 'applicableCase' || field === 'realizationMode') && typeof window.renderPmgStep5Kpis === 'function') {
+    try { window.renderPmgStep5Kpis(); } catch (_) { /* ignore */ }
   }
   if (typeof window.savePmgStateToLocalStorage === 'function') {
     try { window.savePmgStateToLocalStorage(); } catch (_) { /* ignore */ }
@@ -2524,9 +2996,14 @@ window._pmgParentComboTriggerFilter = function(step) {
 window.renderPmgParentComboList = function(step, filterText) {
   const list = document.getElementById(`pmgFilterStep${step}ParentList`);
   if (!list) return;
+  const input = document.getElementById(`pmgFilterStep${step}Parent`);
+  const currentVal = String((input && input.value) || '').trim().toLowerCase();
   const q = String(filterText || '').trim().toLowerCase();
   const options = window.getPmgRootParentOptions();
-  const filtered = q
+  // Si la valeur saisie correspond exactement à un processus père déjà sélectionné,
+  // afficher TOUS les processus père afin de pouvoir basculer directement vers un autre projet
+  const isExactSelected = Boolean(q) && options.some(o => o.name.toLowerCase() === q);
+  const filtered = (q && !isExactSelected)
     ? options.filter(o => o.name.toLowerCase().includes(q))
     : options;
 
@@ -2536,14 +3013,15 @@ window.renderPmgParentComboList = function(step, filterText) {
   }
 
   const totalActs = options.reduce((sum, o) => sum + (o.count || 0), 0);
-  let html = `<button type="button" class="pmg-parent-combo-item pmg-parent-combo-item--all" role="option" data-value="" onclick="selectPmgParentCombo(${step}, '')">
+  let html = `<button type="button" class="pmg-parent-combo-item pmg-parent-combo-item--all${!currentVal ? ' is-active' : ''}" role="option" data-value="" onclick="selectPmgParentCombo(${step}, '')">
       <span>Tous les processus père</span>
       <span class="pmg-parent-combo-count">${totalActs}</span>
     </button>`;
 
   filtered.forEach((o, idx) => {
-    html += `<button type="button" class="pmg-parent-combo-item" role="option" data-value="${escAttr(o.name)}" data-idx="${idx}" onclick="selectPmgParentCombo(${step}, this.getAttribute('data-value'))">
-        <span title="${escAttr(o.name)}">🏛️ ${escHtml(o.name)}</span>
+    const isSel = currentVal && o.name.toLowerCase() === currentVal;
+    html += `<button type="button" class="pmg-parent-combo-item${isSel ? ' is-active' : ''}" role="option" data-value="${escAttr(o.name)}" data-idx="${idx}" onclick="selectPmgParentCombo(${step}, this.getAttribute('data-value'))">
+        <span title="${escAttr(o.name)}">${isSel ? '✓ ' : ''}🏛️ ${escHtml(o.name)}</span>
         <span class="pmg-parent-combo-count">${o.count}</span>
       </button>`;
   });
@@ -2560,7 +3038,8 @@ window.openPmgParentCombo = function(step) {
   const input = document.getElementById(`pmgFilterStep${step}Parent`);
   const list = document.getElementById(`pmgFilterStep${step}ParentList`);
   if (!input || !list) return;
-  window.renderPmgParentComboList(step, input.value);
+  // Toujours montrer tous les processus père à l'ouverture au clic/focus
+  window.renderPmgParentComboList(step, '');
   list.hidden = false;
   input.setAttribute('aria-expanded', 'true');
   window._pmgParentComboState.openStep = step;
@@ -2597,14 +3076,171 @@ window.onPmgParentComboInput = function(step) {
   window._pmgParentComboTriggerFilter(step);
 };
 
+window.pmgTableCollapsedProjects = { 3: new Set(), 4: new Set(), 5: new Set() };
+
+window._getPmgTableBodyByStep = function(step) {
+  const idMap = {
+    3: 'pmgStep2ManualTableBody',
+    4: 'pmgStep3ManualTableBody',
+    5: 'pmgStep4ManualTableBody'
+  };
+  return document.getElementById(idMap[step] || '');
+};
+
+window.groupPmgTableRowsByProject = function(treeRows) {
+  const batch = window.pmgBatchResult || {};
+  const roots = (batch.rootProcesses && batch.rootProcesses.length)
+    ? batch.rootProcesses
+    : (batch.rootProcess ? [batch.rootProcess] : []);
+  const orphanIds = new Set((batch.orphanProcesses || []).map(o => o && o.id).filter(Boolean));
+  const orphanNames = new Set((batch.orphanProcesses || []).map(o => o && String(o.name || '').toLowerCase()).filter(Boolean));
+
+  const rootMetaById = new Map();
+  const rootMetaByName = new Map();
+  roots.forEach((r, idx) => {
+    const info = { key: r.id || r.name || `P${idx + 1}`, label: r.name || r.id || `Projet ${idx + 1}`, pTag: `Processus Parent P${idx + 1}`, isOrphan: false, order: idx };
+    if (r.id) rootMetaById.set(r.id, info);
+    if (r.name) rootMetaByName.set(String(r.name).toLowerCase(), info);
+  });
+
+  const groupsMap = new Map();
+  (treeRows || []).forEach(row => {
+    const act = row.act || {};
+    const rid = act.rootParentId || '';
+    const rname = act.rootParentName || '';
+    const isOrphanAct = Boolean(
+      (rid && orphanIds.has(rid)) ||
+      (rname && orphanNames.has(String(rname).toLowerCase())) ||
+      (act.uniqueId && String(act.uniqueId).startsWith('orphan_'))
+    );
+    const meta = (rid && rootMetaById.get(rid))
+      || (rname && rootMetaByName.get(String(rname).toLowerCase()))
+      || {
+        key: rid || rname || '__default__',
+        label: rname || rid || 'Processus principal',
+        pTag: '',
+        isOrphan: isOrphanAct,
+        order: isOrphanAct ? 1000 : 999
+      };
+    if (!groupsMap.has(meta.key)) {
+      groupsMap.set(meta.key, { ...meta, rows: [] });
+    }
+    groupsMap.get(meta.key).rows.push(row);
+  });
+
+  return Array.from(groupsMap.values()).sort((a, b) => a.order - b.order);
+};
+
+window.renderPmgTableProjectGroupRow = function(step, group, colSpan, isCollapsed) {
+  const keyAttr = escAttr(group.key);
+  const titleText = group.pTag ? `${group.pTag} : ${group.label}` : group.label;
+  const icon = group.isOrphan ? '📎' : '🏛️';
+  const orphanPill = group.isOrphan
+    ? '<span class="pmg-table-proj-orphan-pill" title="Processus BPMN importé mais non appelé par un processus parent (orphelin)">Orphelin (non relié)</span>'
+    : '';
+  return `
+    <tr class="pmg-table-proj-group-row${group.isOrphan ? ' pmg-table-proj-group-row--orphan' : ''}${isCollapsed ? ' is-collapsed' : ''}" data-step="${step}" data-proj-group-header="${keyAttr}" onclick="togglePmgTableProjectGroup(${step}, this.getAttribute('data-proj-group-header'))" title="Cliquer pour replier / déplier ce ${group.isOrphan ? 'processus orphelin' : 'projet'}">
+      <td colspan="${colSpan}">
+        <div class="pmg-table-proj-group-bar">
+          <div class="pmg-table-proj-group-left">
+            <button type="button" class="pmg-tree-parent-toggle" onclick="event.stopPropagation(); togglePmgTableProjectGroup(${step}, this.closest('tr').getAttribute('data-proj-group-header'));" aria-expanded="${isCollapsed ? 'false' : 'true'}">${isCollapsed ? '▶' : '▼'}</button>
+            <span style="font-size:15px;">${icon}</span>
+            <strong class="pmg-table-proj-group-title">${escHtml(titleText)}</strong>
+            ${orphanPill}
+          </div>
+          <span class="pmg-table-proj-group-badge">${group.rows.length} activité(s)</span>
+        </div>
+      </td>
+    </tr>
+  `;
+};
+
+window.togglePmgTableProjectGroup = function(step, groupKey) {
+  const tbody = window._getPmgTableBodyByStep(step);
+  if (!tbody || !groupKey) return;
+  if (!window.pmgTableCollapsedProjects[step]) window.pmgTableCollapsedProjects[step] = new Set();
+  const collapsedSet = window.pmgTableCollapsedProjects[step];
+  const willCollapse = !collapsedSet.has(groupKey);
+  if (willCollapse) collapsedSet.add(groupKey);
+  else collapsedSet.delete(groupKey);
+
+  Array.from(tbody.querySelectorAll('tr[data-proj-group-header]')).forEach(tr => {
+    if (tr.getAttribute('data-proj-group-header') === groupKey) {
+      tr.classList.toggle('is-collapsed', willCollapse);
+      const btn = tr.querySelector('.pmg-tree-parent-toggle');
+      if (btn) {
+        btn.textContent = willCollapse ? '▶' : '▼';
+        btn.setAttribute('aria-expanded', willCollapse ? 'false' : 'true');
+      }
+    }
+  });
+  Array.from(tbody.querySelectorAll('tr[data-proj-group]')).forEach(tr => {
+    if (tr.getAttribute('data-proj-group') === groupKey) {
+      tr.style.display = willCollapse ? 'none' : '';
+    }
+  });
+};
+
+window.expandAllPmgTableProjects = function(step) {
+  const tbody = window._getPmgTableBodyByStep(step);
+  if (!window.pmgTableCollapsedProjects[step]) window.pmgTableCollapsedProjects[step] = new Set();
+  window.pmgTableCollapsedProjects[step].clear();
+  if (!tbody) return;
+  tbody.querySelectorAll('tr[data-proj-group-header]').forEach(tr => {
+    tr.classList.remove('is-collapsed');
+    const btn = tr.querySelector('.pmg-tree-parent-toggle');
+    if (btn) {
+      btn.textContent = '▼';
+      btn.setAttribute('aria-expanded', 'true');
+    }
+  });
+  tbody.querySelectorAll('tr[data-proj-group]').forEach(tr => {
+    tr.style.display = '';
+  });
+};
+
+window.collapseAllPmgTableProjects = function(step) {
+  const tbody = window._getPmgTableBodyByStep(step);
+  if (!window.pmgTableCollapsedProjects[step]) window.pmgTableCollapsedProjects[step] = new Set();
+  const collapsedSet = window.pmgTableCollapsedProjects[step];
+  if (!tbody) return;
+  tbody.querySelectorAll('tr[data-proj-group-header]').forEach(tr => {
+    const key = tr.getAttribute('data-proj-group-header');
+    if (key) collapsedSet.add(key);
+    tr.classList.add('is-collapsed');
+    const btn = tr.querySelector('.pmg-tree-parent-toggle');
+    if (btn) {
+      btn.textContent = '▶';
+      btn.setAttribute('aria-expanded', 'false');
+    }
+  });
+  tbody.querySelectorAll('tr[data-proj-group]').forEach(tr => {
+    tr.style.display = 'none';
+  });
+};
+
 window.selectPmgParentCombo = function(step, value) {
   const input = document.getElementById(`pmgFilterStep${step}Parent`);
   if (input) {
     input.value = value || '';
     input.classList.toggle('has-filter', Boolean(value));
   }
+  // Si un projet précis est choisi dans "Processus père", le déplier dynamiquement
+  if (value && window.pmgTableCollapsedProjects && window.pmgTableCollapsedProjects[step]) {
+    const valLow = String(value).trim().toLowerCase();
+    const batch = window.pmgBatchResult || {};
+    const roots = batch.rootProcesses || [];
+    const matchedRoot = roots.find(r => r && (String(r.name || '').toLowerCase() === valLow || String(r.id || '').toLowerCase() === valLow));
+    if (matchedRoot && matchedRoot.id) window.pmgTableCollapsedProjects[step].delete(matchedRoot.id);
+    window.pmgTableCollapsedProjects[step].delete(value);
+  }
   window.closePmgParentCombo(step);
   window._pmgParentComboTriggerFilter(step);
+
+  // Pointer directement sur le projet déplié en haut du tableau
+  const tbody = window._getPmgTableBodyByStep(step);
+  const wrap = tbody ? tbody.closest('.tbl-wrap') : null;
+  if (wrap) wrap.scrollTop = 0;
 };
 
 window.onPmgParentComboKeydown = function(event, step) {
@@ -3365,6 +4001,125 @@ window.togglePmgStep4Preset = function(presetKey) {
 };
 
 // Step 5 Filtering & Helpers
+window.renderPmgStep5CaseComboList = function() {
+  const list = document.getElementById('pmgFilterStep5CaseList');
+  if (!list) return;
+
+  const activities = window.pmgTempSubprocesses || window.pmgActivities || [];
+  const parentFilter = (window.pmgColFilters?.step5?.parent || '').trim().toLowerCase();
+  const scoped = parentFilter
+    ? activities.filter(a => (a.rootParentName || '').toLowerCase().includes(parentFilter))
+    : activities;
+
+  const countByChain = new Map();
+  let withAny = 0;
+  let withoutAny = 0;
+  scoped.forEach(a => {
+    const gwLen = Array.isArray(a.gatewayConditions) ? a.gatewayConditions.length : 0;
+    const hasText = Boolean((a.applicableCase || '').trim());
+    if (gwLen > 0) {
+      countByChain.set(gwLen, (countByChain.get(gwLen) || 0) + 1);
+    }
+    if (gwLen > 0 || hasText) withAny++;
+    else withoutAny++;
+  });
+
+  const activeCode = window.pmgColFilters?.step5?.caseCount || '';
+  const sortedCounts = Array.from(countByChain.keys()).sort((a, b) => a - b);
+
+  let html = `
+    <button type="button" class="pmg-parent-combo-item pmg-parent-combo-item--all${!activeCode ? ' is-active' : ''}" role="option" onclick="selectPmgStep5CaseCombo('', '')">
+      <span>Toutes les conditions</span>
+      <span class="pmg-parent-combo-count">${scoped.length}</span>
+    </button>
+  `;
+
+  sortedCounts.forEach(n => {
+    const label = n === 1 ? '1 condition enchaînée' : `${n} conditions enchaînées`;
+    const isSel = activeCode === String(n);
+    html += `
+      <button type="button" class="pmg-parent-combo-item${isSel ? ' is-active' : ''}" role="option" onclick="selectPmgStep5CaseCombo('${n}', '${escAttr(label)}')">
+        <span>${isSel ? '✓ ' : ''}🔀 ${escHtml(label)}</span>
+        <span class="pmg-parent-combo-count">${countByChain.get(n)}</span>
+      </button>
+    `;
+  });
+
+  if (withAny > 0) {
+    const isSel = activeCode === 'with';
+    html += `
+      <button type="button" class="pmg-parent-combo-item${isSel ? ' is-active' : ''}" role="option" onclick="selectPmgStep5CaseCombo('with', 'Avec condition(s)')">
+        <span>${isSel ? '✓ ' : ''}✅ Avec condition(s)</span>
+        <span class="pmg-parent-combo-count">${withAny}</span>
+      </button>
+    `;
+  }
+  if (withoutAny > 0) {
+    const isSel = activeCode === 'none';
+    html += `
+      <button type="button" class="pmg-parent-combo-item${isSel ? ' is-active' : ''}" role="option" onclick="selectPmgStep5CaseCombo('none', 'Sans condition')">
+        <span>${isSel ? '✓ ' : ''}— Sans condition</span>
+        <span class="pmg-parent-combo-count">${withoutAny}</span>
+      </button>
+    `;
+  }
+
+  list.innerHTML = html;
+};
+
+window.openPmgStep5CaseCombo = function() {
+  if (typeof window.closePmgParentCombo === 'function') [3, 4, 5].forEach(s => window.closePmgParentCombo(s));
+  const input = document.getElementById('pmgFilterStep5Case');
+  const list = document.getElementById('pmgFilterStep5CaseList');
+  if (!input || !list) return;
+  window.renderPmgStep5CaseComboList();
+  list.hidden = false;
+  input.setAttribute('aria-expanded', 'true');
+};
+
+window.closePmgStep5CaseCombo = function() {
+  const input = document.getElementById('pmgFilterStep5Case');
+  const list = document.getElementById('pmgFilterStep5CaseList');
+  if (list) list.hidden = true;
+  if (input) input.setAttribute('aria-expanded', 'false');
+};
+
+window.togglePmgStep5CaseCombo = function() {
+  const list = document.getElementById('pmgFilterStep5CaseList');
+  if (!list) return;
+  if (list.hidden) {
+    window.openPmgStep5CaseCombo();
+    const input = document.getElementById('pmgFilterStep5Case');
+    if (input) input.focus();
+  } else {
+    window.closePmgStep5CaseCombo();
+  }
+};
+
+window.selectPmgStep5CaseCombo = function(code, label) {
+  const input = document.getElementById('pmgFilterStep5Case');
+  window.pmgColFilters.step5.caseCount = code || '';
+  if (input) {
+    input.value = label || '';
+    input.classList.toggle('has-filter', Boolean(code));
+  }
+  window.pmgColFilters.step5.case = '';
+  window.closePmgStep5CaseCombo();
+  window.renderPmgStep4ManualTable();
+};
+
+window.onPmgStep5CaseComboInput = function() {
+  // Saisie libre : réinitialise le mode compteur et filtre par texte
+  window.pmgColFilters.step5.caseCount = '';
+  window.onPmgStep5FilterChange();
+};
+
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('#pmgStep5CaseCombo')) {
+    if (typeof window.closePmgStep5CaseCombo === 'function') window.closePmgStep5CaseCombo();
+  }
+});
+
 window.onPmgStep5FilterChange = function() {
   const actInput = document.getElementById('pmgFilterStep5Act');
   const parentInput = document.getElementById('pmgFilterStep5Parent');
@@ -3375,13 +4130,15 @@ window.onPmgStep5FilterChange = function() {
   window.pmgColFilters.step5.act = (actInput?.value || '').trim().toLowerCase();
   window.pmgColFilters.step5.parent = (parentInput?.value || '').trim().toLowerCase();
   window.pmgColFilters.step5.mode = modeSelect?.value || 'all';
-  window.pmgColFilters.step5.case = (caseInput?.value || '').trim().toLowerCase();
+  if (!window.pmgColFilters.step5.caseCount) {
+    window.pmgColFilters.step5.case = (caseInput?.value || '').trim().toLowerCase();
+  }
   window.pmgColFilters.step5.comment = (commentInput?.value || '').trim().toLowerCase();
 
   if (actInput) actInput.classList.toggle('has-filter', Boolean(window.pmgColFilters.step5.act));
   if (parentInput) parentInput.classList.toggle('has-filter', Boolean(window.pmgColFilters.step5.parent));
   if (modeSelect) modeSelect.classList.toggle('has-filter', window.pmgColFilters.step5.mode !== 'all');
-  if (caseInput) caseInput.classList.toggle('has-filter', Boolean(window.pmgColFilters.step5.case));
+  if (caseInput) caseInput.classList.toggle('has-filter', Boolean(window.pmgColFilters.step5.case || window.pmgColFilters.step5.caseCount));
   if (commentInput) commentInput.classList.toggle('has-filter', Boolean(window.pmgColFilters.step5.comment));
 
   window.renderPmgStep4ManualTable();
@@ -3398,6 +4155,8 @@ window.clearPmgStep5ColFilter = function(field) {
   } else if (field === 'case') {
     const el = document.getElementById('pmgFilterStep5Case');
     if (el) el.value = '';
+    window.pmgColFilters.step5.caseCount = '';
+    window.closePmgStep5CaseCombo();
   } else if (field === 'comment') {
     const el = document.getElementById('pmgFilterStep5Comment');
     if (el) el.value = '';
@@ -3406,7 +4165,7 @@ window.clearPmgStep5ColFilter = function(field) {
 };
 
 window.resetPmgStep5Filters = function() {
-  window.pmgColFilters.step5 = { act: '', parent: '', mode: 'all', case: '', comment: '', preset: null };
+  window.pmgColFilters.step5 = { act: '', parent: '', mode: 'all', case: '', caseCount: '', comment: '', preset: null };
   const actInput = document.getElementById('pmgFilterStep5Act');
   const parentInput = document.getElementById('pmgFilterStep5Parent');
   const modeSelect = document.getElementById('pmgFilterStep5Mode');
@@ -3418,6 +4177,7 @@ window.resetPmgStep5Filters = function() {
   if (modeSelect) { modeSelect.value = 'all'; modeSelect.classList.remove('has-filter'); }
   if (caseInput) { caseInput.value = ''; caseInput.classList.remove('has-filter'); }
   if (commentInput) { commentInput.value = ''; commentInput.classList.remove('has-filter'); }
+  window.closePmgStep5CaseCombo();
 
   document.querySelectorAll('#pmgStep5FilterToolbar .pmg-filter-pill-btn').forEach(b => b.classList.remove('active'));
 
@@ -3551,8 +4311,15 @@ window.renderPmgStep2ManualTable = function() {
   const colorActors = new Set(['DCI', 'CDD', 'OPS']);
   const levelColors = ['#3b82f6', '#06b6d4', '#f59e0b', '#8b5cf6', '#ec4899', '#ef4444', '#10b981', '#6366f1'];
 
+  const projectGroups = window.groupPmgTableRowsByProject(treeRows);
+  const collapsedSet3 = (window.pmgTableCollapsedProjects && window.pmgTableCollapsedProjects[3]) || new Set();
+  const hasExplicitParentFilter3 = Boolean(f && f.parent);
+
   let html = '';
-  treeRows.forEach((row) => {
+  projectGroups.forEach((group) => {
+    const isCollapsed = !hasExplicitParentFilter3 && collapsedSet3.has(group.key);
+    html += window.renderPmgTableProjectGroupRow(3, group, 5, isCollapsed);
+    group.rows.forEach((row) => {
     const act = row.act;
     const origIdx = activities.findIndex(a => (a.uniqueId || a.id) === (act.uniqueId || act.id));
     const safeIdx = origIdx >= 0 ? origIdx : 0;
@@ -3603,7 +4370,7 @@ window.renderPmgStep2ManualTable = function() {
       if (hasGroup) {
         groupCellHtml = `
           <div style="display:flex; flex-direction:column; gap:4px;">
-            ${window.pmgEditableField(`<input type="text" id="pmgGroupInput_${safeIdx}" class="pmg-step3-field-input" value="${escAttr(groupVal)}" placeholder="Ex: Validateurs_N1" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'userGroup', this.value)">`)}
+            ${window.pmgEditableField(`<input type="text" id="pmgGroupInput_${safeIdx}" class="pmg-step3-field-input" value="${escAttr(groupVal)}" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'userGroup', this.value)">`)}
             <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap;">
               <span class="pmg-badge-ok" style="font-size:10px; width:fit-content;">👤 Groupe candidat défini</span>
             </div>
@@ -3612,14 +4379,14 @@ window.renderPmgStep2ManualTable = function() {
       } else {
         groupCellHtml = `
           <div style="display:flex; flex-direction:column; gap:4px;">
-            ${window.pmgEditableField(`<input type="text" id="pmgGroupInput_${safeIdx}" class="pmg-step3-field-input pmg-input-warn" value="" placeholder="⚠️ Saisir le groupe candidat (ex: Gestionnaires_RH)" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'userGroup', this.value)">`)}
+            ${window.pmgEditableField(`<input type="text" id="pmgGroupInput_${safeIdx}" class="pmg-step3-field-input pmg-input-warn" value="" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'userGroup', this.value)">`)}
             <span class="pmg-badge-warn" style="font-size:10px; width:fit-content;">⚠️ Warning : User Task sans groupe candidat</span>
           </div>
         `;
       }
     } else {
       groupCellHtml = window.pmgEditableField(
-        `<input type="text" id="pmgGroupInput_${safeIdx}" class="pmg-step3-field-input" value="${escAttr(groupVal)}" placeholder="Groupe (optionnel)" title="Modifiable pour tous les types BPMN" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'userGroup', this.value)">`
+        `<input type="text" id="pmgGroupInput_${safeIdx}" class="pmg-step3-field-input" value="${escAttr(groupVal)}" title="Modifiable pour tous les types BPMN" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'userGroup', this.value)">`
       );
     }
 
@@ -3639,9 +4406,9 @@ window.renderPmgStep2ManualTable = function() {
     } else if (act.isInheritedEntity) {
       inheritedPill = '<span class="pmg-badge-herite-parent" title="Entité héritée du processus parent">Hérité du parent</span>';
     } else if (entityVal) {
-      inheritedPill = '<span class="pmg-badge-info" style="font-size:10px; margin-top:4px; width:fit-content;">🏢 Entité</span>';
+      inheritedPill = '<span class="pmg-badge-info" style="font-size:10px; width:fit-content;">🏢 Entité</span>';
     } else {
-      inheritedPill = '<span style="font-size:10px; color:#94a3b8; margin-top:4px; display:block;">Optionnel</span>';
+      inheritedPill = '';
     }
 
     const typeColors = window.getPmgTypeBadgeColors
@@ -3668,7 +4435,7 @@ window.renderPmgStep2ManualTable = function() {
     `;
 
     html += `
-      <tr class="pmg-step3-tree-row" data-context="${isContextOnly ? '1' : '0'}" data-depth="${depth}" data-root-parent="${escAttr(act.rootParentId || '')}">
+      <tr class="pmg-step3-tree-row" data-context="${isContextOnly ? '1' : '0'}" data-depth="${depth}" data-root-parent="${escAttr(act.rootParentId || '')}" data-proj-group="${escAttr(group.key)}"${isCollapsed ? ' style="display:none;"' : ''}>
         <td class="pmg-step3-tree-cell">${treeCard}</td>
         <td class="pmg-step3-type-cell">
           <span class="pmg-step3-type-pill" style="background:${typeColors.background}; color:${typeColors.color}; border-color:${typeColors.borderColor};">
@@ -3677,14 +4444,17 @@ window.renderPmgStep2ManualTable = function() {
         </td>
         <td class="pmg-step3-meta-cell">${parentCell}</td>
         <td class="pmg-step3-field-cell">
-          ${window.pmgEditableField(`<input type="text" id="pmgEntityInput_${safeIdx}" class="pmg-step3-field-input" value="${escAttr(entityVal)}" placeholder="Ex: CDD ou Direction Réseau" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'entity', this.value)">`)}
-          ${inheritedPill}
+          <div class="pmg-entity-inline-row">
+            ${window.pmgEditableField(`<input type="text" id="pmgEntityInput_${safeIdx}" class="pmg-step3-field-input" value="${escAttr(entityVal)}" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'entity', this.value)">`)}
+            ${inheritedPill}
+          </div>
         </td>
         <td class="pmg-step3-field-cell">
           ${groupCellHtml}
         </td>
       </tr>
     `;
+    });
   });
 
   tbody.innerHTML = html;
@@ -4150,11 +4920,12 @@ window.renderPmgVisualTree = function(activities) {
     if (!branchHtml) return;
 
     multiParentHtml += `
-      <div class="pmg-tree-parent-card" style="margin-bottom:14px; border:1px solid rgba(99, 102, 241, 0.3); border-radius:8px; overflow:hidden; background:var(--bg-card); box-shadow:0 2px 8px rgba(0,0,0,0.05);">
-        <div style="background:linear-gradient(90deg, rgba(99, 102, 241, 0.12), rgba(0, 156, 215, 0.08)); padding:10px 14px; border-bottom:1px solid rgba(99, 102, 241, 0.2); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-          <div style="display:flex; align-items:center; gap:8px;">
+      <div class="pmg-tree-parent-card" data-root-id="${escAttr(rootProc.id)}" style="margin-bottom:14px; border:1px solid rgba(99, 102, 241, 0.3); border-radius:8px; overflow:hidden; background:var(--bg-card); box-shadow:0 2px 8px rgba(0,0,0,0.05);">
+        <div class="pmg-tree-parent-header" onclick="togglePmgTreeParent(this.querySelector('.pmg-tree-parent-toggle'))" title="Cliquer pour replier / déplier ce projet">
+          <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+            <button type="button" class="pmg-tree-parent-toggle" onclick="event.stopPropagation(); togglePmgTreeParent(this);" title="Replier / déplier ce projet" aria-expanded="true">▼</button>
             <span style="font-size:17px;">🏛️</span>
-            <div>
+            <div style="min-width:0;">
               <strong style="color:var(--text-primary); font-size:13px;">Processus Parent P${rIdx + 1} : ${escHtml(rootProc.name)}</strong>
               <div style="font-size:11px; color:var(--text-tertiary); font-family:var(--font-mono); margin-top:1px;">Process ID: <code>${escHtml(rootProc.id)}</code> • Fichier: <em>${escHtml(rootProc.fileName || 'source.bpmn')}</em></div>
             </div>
@@ -4165,7 +4936,7 @@ window.renderPmgVisualTree = function(activities) {
             </span>
           </div>
         </div>
-        <div style="padding:10px 12px 14px 12px;">
+        <div class="pmg-tree-parent-body" style="padding:10px 12px 14px 12px;">
           ${branchHtml}
         </div>
       </div>
@@ -4183,6 +4954,18 @@ window.renderPmgVisualTree = function(activities) {
   }
 };
 
+window.togglePmgTreeParent = function(btn) {
+  if (!btn) return;
+  const card = btn.closest('.pmg-tree-parent-card');
+  const body = card ? card.querySelector('.pmg-tree-parent-body') : null;
+  if (!card || !body) return;
+  const isHidden = body.style.display === 'none';
+  body.style.display = isHidden ? 'block' : 'none';
+  btn.textContent = isHidden ? '▼' : '▶';
+  btn.setAttribute('aria-expanded', isHidden ? 'true' : 'false');
+  card.classList.toggle('is-collapsed', !isHidden);
+};
+
 window.togglePmgTreeNode = function(btn) {
   const li = btn.closest('li');
   const ul = li.querySelector('ul');
@@ -4198,13 +4981,41 @@ window.togglePmgTreeNode = function(btn) {
 };
 
 window.expandAllPmgTree = function() {
+  document.querySelectorAll('#pmgVisualTreeBox .pmg-tree-parent-card').forEach(card => {
+    card.classList.remove('is-collapsed');
+    const body = card.querySelector('.pmg-tree-parent-body');
+    if (body) body.style.display = 'block';
+    const toggle = card.querySelector('.pmg-tree-parent-toggle');
+    if (toggle) {
+      toggle.textContent = '▼';
+      toggle.setAttribute('aria-expanded', 'true');
+    }
+  });
   document.querySelectorAll('#pmgVisualTreeBox ul').forEach(ul => ul.style.display = 'block');
   document.querySelectorAll('#pmgVisualTreeBox .tree-toggle-btn').forEach(btn => btn.textContent = '▼');
 };
 
 window.collapseAllPmgTree = function() {
-  document.querySelectorAll('#pmgVisualTreeBox ul').forEach((ul, i) => {
-    if (i > 0) ul.style.display = 'none';
+  const parentCards = document.querySelectorAll('#pmgVisualTreeBox .pmg-tree-parent-card');
+  if (parentCards.length > 1) {
+    parentCards.forEach(card => {
+      card.classList.add('is-collapsed');
+      const body = card.querySelector('.pmg-tree-parent-body');
+      if (body) body.style.display = 'none';
+      const toggle = card.querySelector('.pmg-tree-parent-toggle');
+      if (toggle) {
+        toggle.textContent = '▶';
+        toggle.setAttribute('aria-expanded', 'false');
+      }
+    });
+  }
+  // Garder le <ul> racine de chaque projet visible quand on rouvre le projet,
+  // et replier uniquement les sous-listes imbriquées (enfants des Call Activities / sous-processus)
+  document.querySelectorAll('#pmgVisualTreeBox .pmg-tree-parent-body > ul').forEach(ul => {
+    ul.style.display = 'block';
+  });
+  document.querySelectorAll('#pmgVisualTreeBox li ul').forEach(ul => {
+    ul.style.display = 'none';
   });
   document.querySelectorAll('#pmgVisualTreeBox .tree-toggle-btn').forEach(btn => btn.textContent = '▶');
 };
@@ -4341,36 +5152,59 @@ window.closePmgSmartEntityAssignModal = function() {
   if (modal) modal.style.display = 'none';
 };
 
-window.renderPmgSmartEntityAssignContent = function() {
+window.pmgSmartSelectedProjectId = null;
+
+window.onPmgSmartProjectChange = function(newProjectId) {
+  const prevMode = document.querySelector('input[name="pmgSmartScopeMode"]:checked')?.value || 'subprocess_cascade';
+  const prevTargetEntity = document.getElementById('pmgSmartTargetEntityInput')?.value || '';
+  window.pmgSmartSelectedProjectId = newProjectId || 'all';
+  window.renderPmgSmartEntityAssignContent(window.pmgSmartSelectedProjectId, {
+    preserveMode: prevMode,
+    preserveTargetEntity: prevTargetEntity
+  });
+};
+
+window.renderPmgSmartEntityAssignContent = function(forcedProjectId, options = {}) {
   const container = document.getElementById('pmgSmartEntityAssignModalBody');
   if (!container) return;
 
-  const activities = window.pmgTempSubprocesses || window.pmgActivities || [];
-  if (activities.length === 0) {
+  const allActivities = window.pmgTempSubprocesses || window.pmgActivities || [];
+  if (allActivities.length === 0) {
     container.innerHTML = '<div style="padding:25px; text-align:center; color:var(--text-tertiary);">⚠️ Aucune activité chargée. Veuillez importer des fichiers BPMN à l\'étape 1.</div>';
     return;
   }
 
+  const batch = window.pmgBatchResult || {};
+  const roots = (batch.rootProcesses && batch.rootProcesses.length)
+    ? batch.rootProcesses
+    : (batch.rootProcess ? [batch.rootProcess] : []);
+
+  // Déterminer le projet sélectionné dans l'assistant
+  let activeProjId = forcedProjectId;
+  if (!activeProjId) {
+    if (window.pmgSelectedProjectId && window.pmgSelectedProjectId !== 'all' && roots.some(r => r && r.id === window.pmgSelectedProjectId)) {
+      activeProjId = window.pmgSelectedProjectId;
+    } else if (roots.length === 1) {
+      activeProjId = roots[0].id;
+    } else {
+      activeProjId = 'all';
+    }
+  }
+  window.pmgSmartSelectedProjectId = activeProjId;
+
+  const activities = activeProjId === 'all'
+    ? allActivities
+    : allActivities.filter(a => a && a.rootParentId === activeProjId);
+
   // Extract known entities for quick suggestion chips
   const knownEntities = new Set();
-  const knownSubprocesses = new Map(); // id -> name
   let emptyEntityCount = 0;
-  let userTasksCount = 0;
 
   activities.forEach(act => {
     if (act.entity && act.entity !== 'Non défini' && act.entity.trim()) {
       knownEntities.add(act.entity.trim());
     } else {
       emptyEntityCount++;
-    }
-
-    const isSub = (act.type || '').toLowerCase().includes('sous-processus') || (act.type || '').toLowerCase().includes('call');
-    if (isSub || act.level === 1) {
-      knownSubprocesses.set(act.name || act.id, act);
-    }
-
-    if ((act.type || '').toLowerCase().includes('user')) {
-      userTasksCount++;
     }
   });
 
@@ -4380,14 +5214,52 @@ window.renderPmgSmartEntityAssignContent = function() {
     suggestionsHtml += `<button type="button" class="pmg-filter-pill-btn" onclick="document.getElementById('pmgSmartTargetEntityInput').value='${escAttr(ent)}'; updatePmgSmartEntityPreview();" style="font-size:11px;">🏢 ${escHtml(ent)}</button>`;
   });
   if (!suggestionsHtml) {
-    suggestionsHtml = '<span style="font-size:11.5px; color:var(--text-tertiary); font-style:italic;">Aucune entité déjà déclarée</span>';
+    suggestionsHtml = '<span style="font-size:11.5px; color:var(--text-tertiary); font-style:italic;">Aucune entité déjà déclarée sur ce périmètre</span>';
   }
 
-  // Subprocesses options
-  let subOptionsHtml = '<option value="">-- Choisir un sous-processus / activité macro --</option>';
-  knownSubprocesses.forEach((sub, name) => {
-    subOptionsHtml += `<option value="${escAttr(sub.id)}">${escHtml(sub.name)} (Niveau ${sub.level || 1})</option>`;
+  // Options de la section 1 : Choisissez le projet
+  let projectOptionsHtml = '';
+  if (roots.length > 1) {
+    projectOptionsHtml += `<option value="all"${activeProjId === 'all' ? ' selected' : ''}>🌐 Tous les projets (${allActivities.length} activités)</option>`;
+  }
+  roots.forEach((r, idx) => {
+    const cnt = allActivities.filter(a => a && a.rootParentId === r.id).length;
+    projectOptionsHtml += `<option value="${escAttr(r.id)}"${activeProjId === r.id ? ' selected' : ''}>🏛️ P${idx + 1} : ${escHtml(r.name || r.id)} (${cnt} activités)</option>`;
   });
+  if (!projectOptionsHtml) {
+    projectOptionsHtml = `<option value="all" selected>🌐 Projet actif (${allActivities.length} activités)</option>`;
+  }
+
+  // Options de la liste Sous-processus, Call Activities et activités par niveau du projet sélectionné
+  const formatActivityOption = (act) => {
+    const lvl = Math.max(1, Number(act.level || 1));
+    const indent = lvl > 1 ? '\u00A0\u00A0'.repeat(Math.min(lvl - 1, 5)) + '↳ ' : '';
+    const tLow = String(act.type || act.typeLabel || '').toLowerCase();
+    const isCallOrSub = tLow.includes('call') || tLow.includes('sous-processus') || tLow.includes('subprocess');
+    const icon = isCallOrSub
+      ? '📁'
+      : (tLow.includes('user') ? '👤' : (tLow.includes('service') || tLow.includes('script') ? '⚙️' : '🔹'));
+    const typeTag = act.typeLabel || act.type || 'Activité';
+    const optVal = act.uniqueId || act.id;
+    return `<option value="${escAttr(optVal)}">${indent}${icon} [Niv. ${lvl}] ${escHtml(act.name || act.id)} — ${escHtml(typeTag)}</option>`;
+  };
+
+  let subOptionsHtml = '<option value="">-- Choisir un sous-processus, call activity ou activité --</option>';
+  if (activeProjId === 'all' && roots.length > 1) {
+    roots.forEach((r, idx) => {
+      const projActs = allActivities.filter(a => a && a.rootParentId === r.id);
+      if (!projActs.length) return;
+      subOptionsHtml += `<optgroup label="${escAttr(`🏛️ P${idx + 1} : ${r.name || r.id} (${projActs.length} act.)`)}">`;
+      projActs.forEach(act => {
+        subOptionsHtml += formatActivityOption(act);
+      });
+      subOptionsHtml += '</optgroup>';
+    });
+  } else {
+    activities.forEach(act => {
+      subOptionsHtml += formatActivityOption(act);
+    });
+  }
 
   // Unique types
   const typesSet = new Set(activities.map(a => a.typeLabel || a.type).filter(Boolean));
@@ -4402,25 +5274,41 @@ window.renderPmgSmartEntityAssignContent = function() {
     replaceOptionsHtml += `<option value="${escAttr(ent)}">${escHtml(ent)}</option>`;
   });
 
+  const activeMode = options.preserveMode || 'subprocess_cascade';
+  const activeTargetEntity = options.preserveTargetEntity || '';
+
   container.innerHTML = `
     <div style="display:flex; flex-direction:column; gap:16px;">
-      
-      <!-- Section 1 : Périmètre & Stratégie -->
+
+      <!-- Section 1 : Choix du projet -->
+      <div style="background:linear-gradient(90deg, rgba(0, 156, 215, 0.06), rgba(99, 102, 241, 0.05)); border:1px solid rgba(0, 156, 215, 0.25); border-radius:var(--border-radius-md); padding:14px;">
+        <label for="pmgSmartProjectSelect" style="font-size:13px; font-weight:700; color:var(--text-primary); margin-bottom:8px; display:block;">
+          1. Choisissez le projet :
+        </label>
+        <select id="pmgSmartProjectSelect" class="pmg-smart-select" onchange="onPmgSmartProjectChange(this.value)">
+          ${projectOptionsHtml}
+        </select>
+        <div style="font-size:11.5px; color:var(--text-secondary); margin-top:6px;">
+          Les sous-processus, Call Activities et activités de tous les niveaux ci-dessous sont filtrés sur ce projet (<strong>${activities.length}</strong> activité(s)).
+        </div>
+      </div>
+
+      <!-- Section 2 : Périmètre & Stratégie -->
       <div style="background:var(--bg-hover); border:1px solid var(--border-color); border-radius:var(--border-radius-md); padding:14px;">
         <label style="font-size:13px; font-weight:700; color:var(--text-primary); margin-bottom:8px; display:block;">
-          1. Choisissez la cible / stratégie d'affectation :
+          2. Choisissez la cible / stratégie d'affectation :
         </label>
         
         <div style="display:flex; flex-direction:column; gap:10px; font-size:12.5px;">
           
           <!-- Option 1: Sous-Processus et sa cascade -->
           <label style="display:flex; align-items:flex-start; gap:8px; cursor:pointer;">
-            <input type="radio" name="pmgSmartScopeMode" value="subprocess_cascade" checked onchange="updatePmgSmartEntityPreview()" style="margin-top:3px;">
-            <div style="flex:1;">
-              <strong>🌳 Par Sous-Processus &amp; Cascade sur toute sa branche descendante</strong>
-              <div style="color:var(--text-secondary); font-size:11.5px; margin-top:2px;">Applique l'entité au sous-processus sélectionné ainsi qu'à l'ensemble de ses activités et tâches enfants.</div>
-              <div id="pmgSmartSubprocessSelectWrap" style="margin-top:6px;">
-                <select id="pmgSmartScopeSubprocess" class="srt" style="width:100%; height:32px; font-size:12px;" onchange="updatePmgSmartEntityPreview()">
+            <input type="radio" name="pmgSmartScopeMode" value="subprocess_cascade" ${activeMode === 'subprocess_cascade' ? 'checked' : ''} onchange="updatePmgSmartEntityPreview()" style="margin-top:3px;">
+            <div style="flex:1; min-width:0;">
+              <strong>🌳 Par Sous-Processus / Call Activity &amp; Cascade sur toute sa branche descendante</strong>
+              <div style="color:var(--text-secondary); font-size:11.5px; margin-top:2px;">Applique l'entité à l'élément sélectionné (sous-processus, Call Activity ou activité de tout niveau) ainsi qu'à tous ses enfants.</div>
+              <div id="pmgSmartSubprocessSelectWrap" style="margin-top:8px;">
+                <select id="pmgSmartScopeSubprocess" class="pmg-smart-select" onchange="updatePmgSmartEntityPreview()">
                   ${subOptionsHtml}
                 </select>
               </div>
@@ -4429,7 +5317,7 @@ window.renderPmgSmartEntityAssignContent = function() {
 
           <!-- Option 2: Seulement les cases vides -->
           <label style="display:flex; align-items:flex-start; gap:8px; cursor:pointer;">
-            <input type="radio" name="pmgSmartScopeMode" value="empty_only" onchange="updatePmgSmartEntityPreview()" style="margin-top:3px;">
+            <input type="radio" name="pmgSmartScopeMode" value="empty_only" ${activeMode === 'empty_only' ? 'checked' : ''} onchange="updatePmgSmartEntityPreview()" style="margin-top:3px;">
             <div style="flex:1;">
               <strong>⚠️ Uniquement les activités sans entité (Vides / Non défini)</strong>
               <div style="color:var(--text-secondary); font-size:11.5px; margin-top:2px;">Préserve toutes les entités existantes et ne remplit que les <strong>${emptyEntityCount}</strong> case(s) vide(s).</div>
@@ -4438,7 +5326,7 @@ window.renderPmgSmartEntityAssignContent = function() {
 
           <!-- Option 3: Auto-Déduction d'après les Groupes Candidats -->
           <label style="display:flex; align-items:flex-start; gap:8px; cursor:pointer;">
-            <input type="radio" name="pmgSmartScopeMode" value="group_deduction" onchange="updatePmgSmartEntityPreview()" style="margin-top:3px;">
+            <input type="radio" name="pmgSmartScopeMode" value="group_deduction" ${activeMode === 'group_deduction' ? 'checked' : ''} onchange="updatePmgSmartEntityPreview()" style="margin-top:3px;">
             <div style="flex:1;">
               <strong>🧠 Auto-Déduction Intelligente d'après les Groupes Utilisateurs</strong>
               <div style="color:var(--text-secondary); font-size:11.5px; margin-top:2px;">Déduit l'entité directement depuis le préfixe du groupe (ex: <code>CDD_SUPPORT_CENTRAL</code> &rarr; <strong>CDD</strong>, <code>ADV_N1</code> &rarr; <strong>ADV</strong>).</div>
@@ -4447,12 +5335,12 @@ window.renderPmgSmartEntityAssignContent = function() {
 
           <!-- Option 4: Par Type BPMN -->
           <label style="display:flex; align-items:flex-start; gap:8px; cursor:pointer;">
-            <input type="radio" name="pmgSmartScopeMode" value="by_type" onchange="updatePmgSmartEntityPreview()" style="margin-top:3px;">
-            <div style="flex:1;">
+            <input type="radio" name="pmgSmartScopeMode" value="by_type" ${activeMode === 'by_type' ? 'checked' : ''} onchange="updatePmgSmartEntityPreview()" style="margin-top:3px;">
+            <div style="flex:1; min-width:0;">
               <strong>🏷️ Par Type de Composant BPMN</strong>
               <div style="color:var(--text-secondary); font-size:11.5px; margin-top:2px;">Appliquer l'entité à un type de tâche spécifique.</div>
-              <div id="pmgSmartTypeSelectWrap" style="margin-top:6px; display:none;">
-                <select id="pmgSmartScopeType" class="srt" style="width:100%; height:32px; font-size:12px;" onchange="updatePmgSmartEntityPreview()">
+              <div id="pmgSmartTypeSelectWrap" style="margin-top:8px; display:none;">
+                <select id="pmgSmartScopeType" class="pmg-smart-select" onchange="updatePmgSmartEntityPreview()">
                   ${typeOptionsHtml}
                 </select>
               </div>
@@ -4461,12 +5349,12 @@ window.renderPmgSmartEntityAssignContent = function() {
 
           <!-- Option 5: Remplacer une entité -->
           <label style="display:flex; align-items:flex-start; gap:8px; cursor:pointer;">
-            <input type="radio" name="pmgSmartScopeMode" value="replace_entity" onchange="updatePmgSmartEntityPreview()" style="margin-top:3px;">
-            <div style="flex:1;">
+            <input type="radio" name="pmgSmartScopeMode" value="replace_entity" ${activeMode === 'replace_entity' ? 'checked' : ''} onchange="updatePmgSmartEntityPreview()" style="margin-top:3px;">
+            <div style="flex:1; min-width:0;">
               <strong>🔄 Remplacer une entité existante</strong>
               <div style="color:var(--text-secondary); font-size:11.5px; margin-top:2px;">Remplace toutes les occurrences d'une entité par une nouvelle.</div>
-              <div id="pmgSmartReplaceSelectWrap" style="margin-top:6px; display:none;">
-                <select id="pmgSmartScopeReplaceSource" class="srt" style="width:100%; height:32px; font-size:12px;" onchange="updatePmgSmartEntityPreview()">
+              <div id="pmgSmartReplaceSelectWrap" style="margin-top:8px; display:none;">
+                <select id="pmgSmartScopeReplaceSource" class="pmg-smart-select" onchange="updatePmgSmartEntityPreview()">
                   ${replaceOptionsHtml}
                 </select>
               </div>
@@ -4475,23 +5363,23 @@ window.renderPmgSmartEntityAssignContent = function() {
 
           <!-- Option 6: Global à toutes les activités -->
           <label style="display:flex; align-items:flex-start; gap:8px; cursor:pointer;">
-            <input type="radio" name="pmgSmartScopeMode" value="all" onchange="updatePmgSmartEntityPreview()" style="margin-top:3px;">
+            <input type="radio" name="pmgSmartScopeMode" value="all" ${activeMode === 'all' ? 'checked' : ''} onchange="updatePmgSmartEntityPreview()" style="margin-top:3px;">
             <div style="flex:1;">
-              <strong>🌐 Toutes les activités (${activities.length} activités)</strong>
-              <div style="color:var(--text-secondary); font-size:11.5px; margin-top:2px;">Écrase et applique la même entité à toutes les lignes.</div>
+              <strong>🌐 Toutes les activités du périmètre (${activities.length} activités)</strong>
+              <div style="color:var(--text-secondary); font-size:11.5px; margin-top:2px;">Écrase et applique la même entité à toutes les lignes du projet sélectionné.</div>
             </div>
           </label>
 
         </div>
       </div>
 
-      <!-- Section 2 : Entité cible -->
+      <!-- Section 3 : Entité cible -->
       <div id="pmgSmartTargetEntitySection" style="background:var(--bg-card); border:1px solid var(--border-color); border-radius:var(--border-radius-md); padding:14px;">
         <label style="font-size:13px; font-weight:700; color:var(--text-primary); margin-bottom:6px; display:block;">
-          2. Entité / Acteur cible à affecter :
+          3. Entité / Acteur cible à affecter :
         </label>
         
-        <input type="text" id="pmgSmartTargetEntityInput" placeholder="Ex: CDD, Direction Métier, Support Client..." oninput="updatePmgSmartEntityPreview()" style="width:100%; height:36px; font-size:13px; border-radius:var(--border-radius-md); border:1px solid var(--border-color); background:var(--bg-primary); color:var(--text-primary); padding:6px 10px;">
+        <input type="text" id="pmgSmartTargetEntityInput" value="${escAttr(activeTargetEntity)}" placeholder="Ex: CDD, Direction Métier, Support Client..." oninput="updatePmgSmartEntityPreview()" style="width:100%; height:36px; font-size:13px; border-radius:var(--border-radius-md); border:1px solid var(--border-color); background:var(--bg-primary); color:var(--text-primary); padding:6px 10px; box-sizing:border-box;">
 
         <div style="margin-top:10px;">
           <div style="font-size:11px; font-weight:600; color:var(--text-secondary); margin-bottom:4px;">Suggestions rapides (entités détectées) :</div>
@@ -4501,7 +5389,7 @@ window.renderPmgSmartEntityAssignContent = function() {
         </div>
       </div>
 
-      <!-- Section 3 : Aperçu des activités impactées -->
+      <!-- Aperçu des activités impactées -->
       <div style="border:1px solid var(--border-color); border-radius:var(--border-radius-md); padding:12px; background:var(--bg-primary); max-height:160px; overflow-y:auto;">
         <div style="font-size:11.5px; font-weight:700; color:var(--text-primary); margin-bottom:6px;">
           👁️ Aperçu des activités qui seront modifiées :
@@ -4518,30 +5406,43 @@ window.renderPmgSmartEntityAssignContent = function() {
 };
 
 window.getPmgImpactedActivities = function() {
-  const activities = window.pmgTempSubprocesses || window.pmgActivities || [];
+  const allActivities = window.pmgTempSubprocesses || window.pmgActivities || [];
+  const projId = document.getElementById('pmgSmartProjectSelect')?.value || window.pmgSmartSelectedProjectId || 'all';
+  const activities = projId === 'all'
+    ? allActivities
+    : allActivities.filter(a => a && a.rootParentId === projId);
+
   const mode = document.querySelector('input[name="pmgSmartScopeMode"]:checked')?.value || 'subprocess_cascade';
   const targetEntity = (document.getElementById('pmgSmartTargetEntityInput')?.value || '').trim();
 
   let impacted = [];
 
   if (mode === 'subprocess_cascade') {
-    const subId = document.getElementById('pmgSmartScopeSubprocess')?.value;
-    if (subId) {
-      const targetSub = activities.find(a => a.id === subId);
+    const subKey = document.getElementById('pmgSmartScopeSubprocess')?.value;
+    if (subKey) {
+      const targetSub = activities.find(a => (a.uniqueId || a.id) === subKey || a.id === subKey);
       if (targetSub) {
         impacted.push(targetSub);
 
-        // Find all descendants in hierarchy
-        const parentKeys = new Set([targetSub.id, targetSub.name]);
+        // Find all descendants strictly inside this project's hierarchy
+        const parentKeys = new Set([targetSub.uniqueId, targetSub.id, targetSub.name, targetSub.calledElement].filter(Boolean));
+        const targetRoot = targetSub.rootParentId;
         let addedNew = true;
         while (addedNew) {
           addedNew = false;
           activities.forEach(act => {
             if (!impacted.includes(act)) {
-              if (parentKeys.has(act.parentId) || parentKeys.has(act.embeddedParentId) || (act.parentProcessId && parentKeys.has(act.parentProcessId))) {
+              if (targetRoot && act.rootParentId && act.rootParentId !== targetRoot) return;
+              if (
+                parentKeys.has(act.parentId) ||
+                parentKeys.has(act.embeddedParentId) ||
+                (act.parentProcessId && parentKeys.has(act.parentProcessId))
+              ) {
                 impacted.push(act);
-                parentKeys.add(act.id);
-                parentKeys.add(act.name);
+                if (act.uniqueId) parentKeys.add(act.uniqueId);
+                if (act.id) parentKeys.add(act.id);
+                if (act.name) parentKeys.add(act.name);
+                if (act.calledElement) parentKeys.add(act.calledElement);
                 addedNew = true;
               }
             }
@@ -4642,7 +5543,9 @@ window.applyPmgSmartEntityAssignment = function() {
   window.closePmgSmartEntityAssignModal();
 
   if (window.renderPmgStep2ManualTable) window.renderPmgStep2ManualTable();
+  if (window.renderPmgStep3Kpis) window.renderPmgStep3Kpis();
   if (window.renderPmgMatrix) window.renderPmgMatrix();
+  if (window.savePmgStateToLocalStorage) window.savePmgStateToLocalStorage();
 
   alert(`🎉 Affectation réussie ! ${count} activité(s) mise(s) à jour avec succès.`);
 };
@@ -4817,8 +5720,15 @@ window.renderPmgStep3ManualTable = function() {
     return;
   }
 
+  const projectGroups4 = window.groupPmgTableRowsByProject(treeRows);
+  const collapsedSet4 = (window.pmgTableCollapsedProjects && window.pmgTableCollapsedProjects[4]) || new Set();
+  const hasExplicitParentFilter4 = Boolean(f && f.parent);
+
   let html = '';
-  treeRows.forEach((row) => {
+  projectGroups4.forEach((group) => {
+    const isCollapsed = !hasExplicitParentFilter4 && collapsedSet4.has(group.key);
+    html += window.renderPmgTableProjectGroupRow(4, group, 5, isCollapsed);
+    group.rows.forEach((row) => {
     const act = row.act;
     const origIdx = activities.findIndex(a => (a.uniqueId || a.id) === (act.uniqueId || act.id));
     const safeIdx = origIdx >= 0 ? origIdx : 0;
@@ -4844,7 +5754,7 @@ window.renderPmgStep3ManualTable = function() {
     });
 
     html += `
-      <tr class="pmg-step3-tree-row" data-context="${isContextOnly ? '1' : '0'}" data-depth="${depth}" data-root-parent="${escAttr(act.rootParentId || '')}">
+      <tr class="pmg-step3-tree-row" data-context="${isContextOnly ? '1' : '0'}" data-depth="${depth}" data-root-parent="${escAttr(act.rootParentId || '')}" data-proj-group="${escAttr(group.key)}"${isCollapsed ? ' style="display:none;"' : ''}>
         <td class="pmg-step3-tree-cell">${treeCard}</td>
         <td class="pmg-step3-type-cell">
           <span class="pmg-step3-type-pill" style="background:${typeColors.background}; color:${typeColors.color}; border-color:${typeColors.borderColor};">
@@ -4866,6 +5776,7 @@ window.renderPmgStep3ManualTable = function() {
         </td>
       </tr>
     `;
+    });
   });
 
   tbody.innerHTML = html;
@@ -5026,7 +5937,18 @@ window.renderPmgStep4ManualTable = function() {
       if (curMode !== f.mode.toLowerCase()) return false;
     }
 
-    if (f.case) {
+    if (f.caseCount) {
+      const gwLen = Array.isArray(act.gatewayConditions) ? act.gatewayConditions.length : 0;
+      const hasText = Boolean((act.applicableCase || '').trim());
+      if (f.caseCount === 'with') {
+        if (gwLen === 0 && !hasText) return false;
+      } else if (f.caseCount === 'none') {
+        if (gwLen > 0 || hasText) return false;
+      } else {
+        const expected = parseInt(f.caseCount, 10);
+        if (!isNaN(expected) && gwLen !== expected) return false;
+      }
+    } else if (f.case) {
       const c = (act.applicableCase || '').toLowerCase();
       if (!c.includes(f.case)) return false;
     }
@@ -5056,8 +5978,15 @@ window.renderPmgStep4ManualTable = function() {
     return;
   }
 
+  const projectGroups5 = window.groupPmgTableRowsByProject(treeRows);
+  const collapsedSet5 = (window.pmgTableCollapsedProjects && window.pmgTableCollapsedProjects[5]) || new Set();
+  const hasExplicitParentFilter5 = Boolean(f && f.parent);
+
   let html = '';
-  treeRows.forEach((row) => {
+  projectGroups5.forEach((group) => {
+    const isCollapsed = !hasExplicitParentFilter5 && collapsedSet5.has(group.key);
+    html += window.renderPmgTableProjectGroupRow(5, group, 5, isCollapsed);
+    group.rows.forEach((row) => {
     const act = row.act;
     const origIdx = activities.findIndex(a => (a.uniqueId || a.id) === (act.uniqueId || act.id));
     const safeIdx = origIdx >= 0 ? origIdx : 0;
@@ -5106,7 +6035,7 @@ window.renderPmgStep4ManualTable = function() {
     });
 
     html += `
-      <tr class="pmg-step3-tree-row" data-context="${isContextOnly ? '1' : '0'}" data-depth="${depth}" data-root-parent="${escAttr(act.rootParentId || '')}">
+      <tr class="pmg-step3-tree-row" data-context="${isContextOnly ? '1' : '0'}" data-depth="${depth}" data-root-parent="${escAttr(act.rootParentId || '')}" data-proj-group="${escAttr(group.key)}"${isCollapsed ? ' style="display:none;"' : ''}>
         <td class="pmg-step3-tree-cell">${treeCard}</td>
         <td class="pmg-step3-meta-cell">${parentCell}</td>
         <td class="pmg-step3-field-cell" style="vertical-align:middle;">
@@ -5114,15 +6043,19 @@ window.renderPmgStep4ManualTable = function() {
         </td>
         <td class="pmg-step3-field-cell" style="vertical-align:middle;">
           <div class="pmg-step5-case-wrap">
-            ${window.pmgEditableField(`<textarea id="pmgCaseInput_${safeIdx}" class="pmg-step5-input pmg-step5-case-input" rows="${Math.min(Math.max(gwCount, 1), 4)}" placeholder="Ex: [TDJ…] = &quot;oui&quot; et les activités &quot;A&quot; et &quot;B&quot; sont réalisées en parallèle !" title="${escAttr(caseVal)}" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'applicableCase', this.value)">${escHtml(caseVal)}</textarea>`)}
+            ${window.pmgEditableField(
+              `<textarea id="pmgCaseInput_${safeIdx}" class="pmg-step5-input pmg-step5-case-input" rows="${Math.min(Math.max(gwCount, 1), 4)}" title="${escAttr(caseVal)}" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'applicableCase', this.value)">${escHtml(caseVal)}</textarea>`,
+              `<button type="button" class="pmg-edit-toggle pmg-io-view-btn" onclick="event.preventDefault(); event.stopPropagation(); openPmgApplicableCaseModal('${actKey}');" title="Afficher la condition complète" aria-label="Afficher la condition complète">👁️</button>`
+            )}
             ${caseHint}
           </div>
         </td>
         <td class="pmg-step3-field-cell" style="vertical-align:middle;">
-          ${window.pmgEditableField(`<input type="text" id="pmgCommentInput_${safeIdx}" class="pmg-step5-input" value="${escAttr(commentVal)}" placeholder="Ex: Traitement physique" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'comment', this.value)">`)}
+          ${window.pmgEditableField(`<input type="text" id="pmgCommentInput_${safeIdx}" class="pmg-step5-input" value="${escAttr(commentVal)}" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStepActivityField('${actKey}', 'comment', this.value)">`)}
         </td>
       </tr>
     `;
+    });
   });
 
   tbody.innerHTML = html;
@@ -5273,8 +6206,14 @@ window.extractPmgProcessVersionTag = function(procEl) {
   return '';
 };
 
-window.handlePmgOneShotBpmnFiles = function(files) {
+window.handlePmgOneShotBpmnFiles = function(files, options = {}) {
   if (!files || files.length === 0) return;
+  const hasExistingRealFiles = Array.isArray(window.pmgCurrentFileEntries)
+    && window.pmgCurrentFileEntries.length > 0
+    && !window.pmgIsDemoBatch;
+  const appendMode = (options && typeof options.append === 'boolean')
+    ? options.append
+    : hasExistingRealFiles;
 
   const fileList = Array.from(files);
   const validFiles = fileList.filter(f => {
@@ -5290,8 +6229,12 @@ window.handlePmgOneShotBpmnFiles = function(files) {
 
   const uploadTitle = document.getElementById('uploadTitlePmgOneShot');
   const uploadSub = document.getElementById('uploadSubPmgOneShot');
-  if (uploadTitle) uploadTitle.textContent = `Chargement & Analyse de ${validFiles.length} fichier(s) BPMN...`;
-  if (uploadSub) uploadSub.textContent = `Traitement des dépendances et extraction multi-processus en cours...`;
+  if (uploadTitle) {
+    uploadTitle.textContent = appendMode
+      ? `Ajout de ${validFiles.length} fichier(s) BPMN au lot multi-projets...`
+      : `Chargement & Analyse de ${validFiles.length} fichier(s) BPMN...`;
+  }
+  if (uploadSub) uploadSub.textContent = `Traitement des dépendances et extraction multi-projets en cours...`;
 
   const filePromises = validFiles.map(file => {
     return new Promise((resolve, reject) => {
@@ -5303,19 +6246,377 @@ window.handlePmgOneShotBpmnFiles = function(files) {
   });
 
   Promise.all(filePromises)
-    .then(fileEntries => {
-      window.pmgCurrentFileEntries = fileEntries;
-      const batchResult = window.parseBpmnBatchForPmg(fileEntries);
+    .then(newEntries => {
+      let mergedEntries = newEntries;
+      if (appendMode && Array.isArray(window.pmgCurrentFileEntries) && window.pmgCurrentFileEntries.length > 0) {
+        const byName = new Map();
+        window.pmgCurrentFileEntries.forEach(entry => {
+          const key = entry.fileName || entry.name || '';
+          if (key) byName.set(key, { ...entry, fileName: key });
+        });
+        newEntries.forEach(entry => {
+          const key = entry.fileName || entry.name || '';
+          if (key) byName.set(key, { ...entry, fileName: key });
+        });
+        mergedEntries = Array.from(byName.values());
+      }
+
+      window.pmgCurrentFileEntries = mergedEntries;
+      window.pmgIsDemoBatch = false;
+      window.pmgExplicitParents = null;
+      const batchResult = window.parseBpmnBatchForPmg(mergedEntries);
       window.populatePmgAllStepsFromBpmnBatch(batchResult);
-      if (uploadTitle) uploadTitle.textContent = `✅ ${validFiles.length} fichier(s) BPMN importé(s) avec succès !`;
+      if (uploadTitle) {
+        uploadTitle.textContent = batchResult.rootProcesses.length > 1
+          ? `✅ Multi-Projets BPMN : ${batchResult.rootProcesses.length} projets (${mergedEntries.length} fichiers) importés !`
+          : `✅ ${mergedEntries.length} fichier(s) BPMN importé(s) avec succès !`;
+      }
       const rootNames = batchResult.rootProcesses.map((r, i) => `P${i + 1}: ${r.name}`).join(', ');
-      if (uploadSub) uploadSub.textContent = `${batchResult.rootProcesses.length} processus parent(s) racine(s) (${rootNames}) — ${batchResult.structuredActivities.length} activités extraites`;
+      if (uploadSub) {
+        uploadSub.textContent = `${batchResult.rootProcesses.length} processus parent(s) racine(s) (${rootNames}) — ${batchResult.structuredActivities.length} activités extraites`;
+      }
     })
     .catch(err => {
       console.error("Erreur lors de l'import BPMN One-Shot :", err);
       alert("Erreur lors de l'analyse des fichiers BPMN : " + (err.message || err));
       if (uploadTitle) uploadTitle.textContent = "Glissez-déposez ici vos fichiers BPMN (Parent + Sous-processus)";
     });
+};
+
+window.triggerPmgAddProjectFiles = function() {
+  let input = document.getElementById('fileInputPmgAddProject');
+  if (!input) {
+    input = document.createElement('input');
+    input.type = 'file';
+    input.id = 'fileInputPmgAddProject';
+    input.accept = '.bpmn,.xml';
+    input.multiple = true;
+    input.style.display = 'none';
+    input.addEventListener('change', (e) => {
+      if (e.target.files && e.target.files.length > 0) {
+        window.handlePmgOneShotBpmnFiles(e.target.files, { append: true });
+      }
+      input.value = '';
+    });
+    document.body.appendChild(input);
+  }
+  input.value = '';
+  input.click();
+};
+
+window.getPmgProjectScopedActivities = function() {
+  const acts = window.pmgTempSubprocesses || window.pmgActivities || [];
+  const sel = window.pmgSelectedProjectId || window.pmgParentFilter || 'all';
+  if (!sel || sel === 'all' || sel === 'shared_only') return acts;
+  return acts.filter(a => a && a.rootParentId === sel);
+};
+
+window.formatPmgExporterLabel = function(exporter, exporterVersion) {
+  const exp = String(exporter || '').trim();
+  const ver = String(exporterVersion || '').trim();
+  if (!exp) return '';
+  // Ne conserver la version que si c'est un numéro de version lisible (ex: 5.44.0, v1.2.3),
+  // et masquer les hashes techniques de commit (ex: e787c33, 61bf0ec) de Camunda Web Modeler
+  const isReadableVersion = /^v?\d+(?:\.\d+)+(?:[-._][0-9A-Za-z]+)*$/i.test(ver);
+  return isReadableVersion ? `${exp} ${ver}` : exp;
+};
+
+window.aggregatePmgMultiProjectField = function(roots, valueExtractor, options = {}) {
+  const list = Array.isArray(roots) ? roots : [];
+  if (!list.length) return '';
+  const entries = list.map((r, i) => ({
+    idx: i,
+    tag: `P${i + 1}`,
+    name: (r && (r.name || r.id)) || `P${i + 1}`,
+    val: String(valueExtractor(r, i) || '').trim()
+  }));
+  const present = entries.filter(e => e.val.length > 0);
+  if (!present.length) return '';
+
+  const groups = [];
+  const byKey = new Map();
+  present.forEach(e => {
+    const k = e.val.toLowerCase();
+    if (!byKey.has(k)) {
+      const grp = { val: e.val, items: [e] };
+      byKey.set(k, grp);
+      groups.push(grp);
+    } else {
+      byKey.get(k).items.push(e);
+    }
+  });
+
+  // Si tous les projets ont exactement la même valeur, n'en afficher qu'une seule
+  if (present.length === list.length && groups.length === 1) {
+    return groups[0].val;
+  }
+
+  // Si un seul projet sur N possède une valeur et qu'on demande de préciser son nom
+  if (options.includeProjectNameWhenSingle && present.length === 1) {
+    return `${present[0].tag} (${present[0].name}): ${present[0].val}`;
+  }
+
+  return groups
+    .map(g => `${g.items.map(it => it.tag).join(', ')}: ${g.val}`)
+    .join(' | ');
+};
+
+window.buildPmgMetadataForScope = function(batch, scopeId, scopedActs) {
+  const roots = (batch && batch.rootProcesses && batch.rootProcesses.length)
+    ? batch.rootProcesses
+    : (batch && batch.rootProcess ? [batch.rootProcess] : []);
+  const isAll = !scopeId || scopeId === 'all';
+  const selectedRoot = isAll ? null : (roots.find(r => r && r.id === scopeId) || null);
+  const acts = Array.isArray(scopedActs)
+    ? scopedActs
+    : (typeof window.getPmgProjectScopedActivities === 'function' ? window.getPmgProjectScopedActivities() : []);
+
+  const joinUnique = (vals, sep = ' | ') => {
+    const seen = new Set();
+    const out = [];
+    (vals || []).forEach(v => {
+      const s = String(v || '').trim();
+      if (!s) return;
+      const k = s.toLowerCase();
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push(s);
+    });
+    return out.join(sep);
+  };
+
+  if (isAll && roots.length > 1) {
+    const perProjectCounts = new Map();
+    acts.forEach(a => {
+      if (a && a.rootParentId) {
+        perProjectCounts.set(a.rootParentId, (perProjectCounts.get(a.rootParentId) || 0) + 1);
+      }
+    });
+
+    const parentNamesTitle = roots.map((r, i) => `P${i + 1}: ${r.name || r.id || 'Projet'}`).join(' & ');
+    const allIds = joinUnique(roots.map(r => r.id), ' | ');
+    const allExporters = window.aggregatePmgMultiProjectField(
+      roots,
+      r => window.formatPmgExporterLabel(r.exporter, r.exporterVersion)
+    );
+    const allVersions = window.aggregatePmgMultiProjectField(
+      roots,
+      r => r.versionTag || '',
+      { includeProjectNameWhenSingle: true }
+    );
+    const allPlatforms = window.aggregatePmgMultiProjectField(
+      roots,
+      r => r.platformVersion || [r.executionPlatform, r.executionPlatformVersion].filter(Boolean).join(' ').trim()
+    );
+    const savedOwners = roots.map(r => (window.pmgProjectMetadataById && window.pmgProjectMetadataById[r.id]?.owner) || '');
+    const savedFilles = roots.map(r => (window.pmgProjectMetadataById && window.pmgProjectMetadataById[r.id]?.defaultFille) || '');
+    const breakdown = roots
+      .map((r, i) => `P${i + 1}: ${r.name || r.id} (${perProjectCounts.get(r.id) || 0} act.)`)
+      .join(' · ');
+
+    return {
+      id: allIds,
+      name: parentNamesTitle || 'Processus Multi-Projets',
+      owner: joinUnique(savedOwners, ' | '),
+      exporter: allExporters,
+      version: allVersions,
+      platformVersion: allPlatforms,
+      badges: `Multi-Projets (${roots.length}) : ${roots.map((_, i) => `P${i + 1}`).join(' / ')}`,
+      defaultFille: joinUnique(savedFilles, ' | '),
+      desc: `Cartographie globale multi-projets (${roots.length} projets, ${acts.length} activités au total) : ${breakdown}.`
+    };
+  }
+
+  const singleRoot = selectedRoot || roots[0] || {};
+  return {
+    id: singleRoot.id || '',
+    name: singleRoot.name || '',
+    owner: '',
+    exporter: window.formatPmgExporterLabel(singleRoot.exporter, singleRoot.exporterVersion),
+    version: singleRoot.versionTag || '',
+    platformVersion: singleRoot.platformVersion || [singleRoot.executionPlatform, singleRoot.executionPlatformVersion].filter(Boolean).join(' ').trim(),
+    badges: 'CDD / CPE / SGP / SP0',
+    defaultFille: '',
+    desc: singleRoot.description || `Cartographie du projet ${singleRoot.name || ''} (${acts.length} activités).`
+  };
+};
+
+window.selectPmgProject = function(rootProcId, targetStep = 1, shouldScroll = true) {
+  const batch = window.pmgBatchResult;
+  if (!batch) return;
+
+  const isAll = !rootProcId || rootProcId === 'all';
+  const roots = batch.rootProcesses || (batch.rootProcess ? [batch.rootProcess] : []);
+  const selectedRoot = isAll ? null : roots.find(r => r && r.id === rootProcId);
+  if (!isAll && !selectedRoot) return;
+
+  window.pmgSelectedProjectId = isAll ? 'all' : selectedRoot.id;
+
+  // 1. Mettre à jour l'étape 1 (Métadonnées du Processus) selon la portée (globale ou projet sélectionné)
+  const acts = window.pmgTempSubprocesses || window.pmgActivities || [];
+  const scopedActs = isAll ? acts : acts.filter(a => a && a.rootParentId === selectedRoot.id);
+  const defaultMeta = window.buildPmgMetadataForScope(batch, window.pmgSelectedProjectId, scopedActs);
+
+  const savedMeta = (window.pmgProjectMetadataById && window.pmgProjectMetadataById[window.pmgSelectedProjectId]) || null;
+  const meta = savedMeta ? { ...defaultMeta, ...savedMeta } : defaultMeta;
+
+  if (document.getElementById('pmgProcessNameStep')) document.getElementById('pmgProcessNameStep').value = meta.name || '';
+  if (document.getElementById('pmgProcessIdStep')) document.getElementById('pmgProcessIdStep').value = meta.id || '';
+  if (document.getElementById('pmgProcessOwnerStep')) document.getElementById('pmgProcessOwnerStep').value = meta.owner || '';
+  if (document.getElementById('pmgExporterStep')) document.getElementById('pmgExporterStep').value = meta.exporter || '';
+  if (document.getElementById('pmgProcessVersionStep')) document.getElementById('pmgProcessVersionStep').value = meta.version || '';
+  if (document.getElementById('pmgPlatformVersionStep')) document.getElementById('pmgPlatformVersionStep').value = meta.platformVersion || '';
+  if (document.getElementById('pmgProjectBadgesStep')) document.getElementById('pmgProjectBadgesStep').value = meta.badges || '';
+  if (document.getElementById('pmgDefaultProcessFilleStep')) document.getElementById('pmgDefaultProcessFilleStep').value = meta.defaultFille || '';
+  if (document.getElementById('pmgProcessDescStep')) document.getElementById('pmgProcessDescStep').value = meta.desc || '';
+  if (typeof window.syncPmgStep1Metadata === 'function') window.syncPmgStep1Metadata();
+
+  // 2. Filtrer l'étape 2 (Arborescence + Camunda BPMN) sur ce projet
+  if (typeof window.setPmgParentFilter === 'function') {
+    window.setPmgParentFilter(isAll ? 'all' : selectedRoot.id);
+  }
+
+  // 3. Filtrer les étapes 3, 4 et 5 sur ce projet via leur filtre Processus père
+  const parentNameVal = isAll ? '' : (selectedRoot.name || '');
+  const parentNameLower = parentNameVal.trim().toLowerCase();
+  [
+    { inputId: 'pmgFilterStep3Parent', key: 'step3' },
+    { inputId: 'pmgFilterStep4Parent', key: 'step4' },
+    { inputId: 'pmgFilterStep5Parent', key: 'step5' }
+  ].forEach(({ inputId, key }) => {
+    const inp = document.getElementById(inputId);
+    if (inp) {
+      inp.value = parentNameVal;
+      inp.classList.toggle('has-filter', Boolean(parentNameLower));
+    }
+    if (window.pmgColFilters && window.pmgColFilters[key]) {
+      window.pmgColFilters[key].parent = parentNameLower;
+    }
+  });
+
+  if (typeof window.renderPmgStep2ManualTable === 'function') window.renderPmgStep2ManualTable();
+  if (typeof window.renderPmgStep3ManualTable === 'function') window.renderPmgStep3ManualTable();
+  if (typeof window.renderPmgStep4ManualTable === 'function') window.renderPmgStep4ManualTable();
+
+  // 4. Rafraîchir les KPIs des 5 étapes
+  if (typeof window.renderPmgStep1Kpis === 'function') window.renderPmgStep1Kpis();
+  if (typeof window.renderPmgStep2Kpis === 'function') window.renderPmgStep2Kpis();
+  if (typeof window.renderPmgStep3Kpis === 'function') window.renderPmgStep3Kpis();
+  if (typeof window.renderPmgStep4Kpis === 'function') window.renderPmgStep4Kpis();
+  if (typeof window.renderPmgStep5Kpis === 'function') window.renderPmgStep5Kpis();
+
+  // 5. Mettre en surbrillance la carte projet sélectionnée
+  if (typeof window.renderPmgBatchSummary === 'function') {
+    window.renderPmgBatchSummary(batch);
+  }
+
+  // 6. Revenir à l'étape cible (par défaut étape 1 : 1. Métadonnées du Processus)
+  if (typeof window.pmgStepGoBack === 'function') {
+    window.pmgStepGoBack(targetStep);
+  }
+  if (shouldScroll) {
+    const wizardEl = document.getElementById('pmg-wizard-container');
+    if (wizardEl && typeof wizardEl.scrollIntoView === 'function') {
+      try { wizardEl.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (_) {}
+    }
+  }
+};
+
+window.focusPmgProject = function(rootProcId) {
+  window.selectPmgProject(rootProcId, 2);
+};
+
+window.togglePmgSummaryProjectMenu = function() {
+  const menu = document.getElementById('pmgSummaryProjectMenu');
+  const btn = document.getElementById('pmgSummaryProjectSelect');
+  if (!menu) return;
+  const willOpen = menu.hasAttribute('hidden');
+  if (willOpen) {
+    menu.removeAttribute('hidden');
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+  } else {
+    menu.setAttribute('hidden', '');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+};
+
+window.closePmgSummaryProjectMenu = function() {
+  const menu = document.getElementById('pmgSummaryProjectMenu');
+  const btn = document.getElementById('pmgSummaryProjectSelect');
+  if (menu) menu.setAttribute('hidden', '');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+};
+
+if (typeof document !== 'undefined' && !window.__pmgSummaryMenuOutsideBound) {
+  window.__pmgSummaryMenuOutsideBound = true;
+  document.addEventListener('click', (e) => {
+    const dd = document.getElementById('pmgSummaryProjectDropdown');
+    if (dd && e.target && !dd.contains(e.target)) {
+      window.closePmgSummaryProjectMenu();
+    }
+  });
+}
+
+window.removePmgProject = function(rootProcId) {
+  const entries = window.pmgCurrentFileEntries || [];
+  const batch = window.pmgBatchResult;
+  if (!batch || !Array.isArray(batch.projectSummaries) || batch.projectSummaries.length <= 1) return;
+
+  const targetProj = batch.projectSummaries.find(p => p.id === rootProcId);
+  if (!targetProj) return;
+
+  // Fichiers utilisés par les autres projets restants (pour préserver les sous-processus partagés)
+  const keptFileNames = new Set();
+  const procCatalog = batch.processCatalog || new Map();
+  batch.projectSummaries.forEach(p => {
+    if (p.id === rootProcId) return;
+    if (p.fileName) keptFileNames.add(p.fileName);
+    (p.linkedSubprocesses || []).forEach(spId => {
+      const sp = procCatalog.get(spId);
+      if (sp && sp.fileName) keptFileNames.add(sp.fileName);
+    });
+  });
+
+  // Retirer le fichier du projet ciblé + les fichiers de sous-processus exclusifs à ce projet
+  const filesToDrop = new Set();
+  if (targetProj.fileName && !keptFileNames.has(targetProj.fileName)) {
+    filesToDrop.add(targetProj.fileName);
+  }
+  (targetProj.linkedSubprocesses || []).forEach(spId => {
+    const sp = procCatalog.get(spId);
+    if (sp && sp.fileName && !keptFileNames.has(sp.fileName)) {
+      filesToDrop.add(sp.fileName);
+    }
+  });
+
+  const remaining = entries.filter(e => !filesToDrop.has(e.fileName || e.name || ''));
+  if (remaining.length === 0) return;
+
+  if (window.pmgParentFilter === rootProcId) {
+    window.pmgParentFilter = 'all';
+  }
+  if (window.pmgSelectedProjectId === rootProcId) {
+    window.pmgSelectedProjectId = 'all';
+  }
+  if (window.pmgProjectMetadataById && window.pmgProjectMetadataById[rootProcId]) {
+    delete window.pmgProjectMetadataById[rootProcId];
+  }
+  window.pmgCurrentFileEntries = remaining;
+  window.pmgExplicitParents = null;
+  const newBatch = window.parseBpmnBatchForPmg(remaining);
+  window.populatePmgAllStepsFromBpmnBatch(newBatch);
+
+  const uploadTitle = document.getElementById('uploadTitlePmgOneShot');
+  const uploadSub = document.getElementById('uploadSubPmgOneShot');
+  if (uploadTitle) {
+    uploadTitle.textContent = newBatch.rootProcesses.length > 1
+      ? `✅ Multi-Projets BPMN : ${newBatch.rootProcesses.length} projets (${remaining.length} fichiers) importés !`
+      : `✅ ${remaining.length} fichier(s) BPMN importé(s) avec succès !`;
+  }
+  if (uploadSub) {
+    const rootNames = newBatch.rootProcesses.map((r, i) => `P${i + 1}: ${r.name}`).join(', ');
+    uploadSub.textContent = `${newBatch.rootProcesses.length} processus parent(s) racine(s) (${rootNames}) — ${newBatch.structuredActivities.length} activités extraites`;
+  }
 };
 
 
@@ -5379,7 +6680,7 @@ window.detectBpmnElementType = function(el, fallbackName) {
 
 /**
  * Mapping codes couleur Camunda Modeler (BPMNDI) → Acteurs métier.
- * Bleu = DCI, Vert = CDD, Violet = OPS.
+ * Bleu (tous degrés) = DCI, Vert (tous degrés) = CDD, Violet & Rouge/Rose/Bordeaux (tous degrés) = OPS.
  */
 window.PMG_COLOR_ACTOR_MAP = {
   '#0d4372': 'DCI',
@@ -5387,18 +6688,98 @@ window.PMG_COLOR_ACTOR_MAP = {
   '#205022': 'CDD',
   '#c8e6c9': 'CDD',
   '#5b176d': 'OPS',
-  '#e1bee7': 'OPS'
+  '#e1bee7': 'OPS',
+  '#e6e6fa': 'OPS',
+  '#831311': 'OPS',
+  '#ffcdd2': 'OPS'
+};
+
+window.PMG_NAMED_COLOR_HEX = {
+  blue: '#0000ff', navy: '#000080', royalblue: '#4169e1', dodgerblue: '#1e90ff',
+  deepskyblue: '#00bfff', skyblue: '#87ceeb', lightskyblue: '#87cefa', lightblue: '#add8e6',
+  steelblue: '#4682b4', cornflowerblue: '#6495ed', powderblue: '#b0e0e6', mediumblue: '#0000cd',
+  darkblue: '#00008b', midnightblue: '#191970', cadetblue: '#5f9ea0', slateblue: '#6a5acd',
+  cyan: '#00ffff', aqua: '#00ffff', turquoise: '#40e0d0',
+  green: '#008000', lime: '#00ff00', limegreen: '#32cd32', forestgreen: '#228b22',
+  seagreen: '#2e8b57', mediumseagreen: '#3cb371', lightgreen: '#90ee90', palegreen: '#98fb98',
+  darkgreen: '#006400', springgreen: '#00ff7f', mediumspringgreen: '#00fa9a', yellowgreen: '#9acd32',
+  olivedrab: '#6b8e23', darkseagreen: '#8fbc8f', lawngreen: '#7cfc00', chartreuse: '#7fff00',
+  purple: '#800080', violet: '#ee82ee', indigo: '#4b0082', magenta: '#ff00ff',
+  fuchsia: '#ff00ff', orchid: '#da70d6', plum: '#dda0dd', lavender: '#e6e6fa',
+  thistle: '#d8bfd8', mediumpurple: '#9370db', blueviolet: '#8a2be2', darkviolet: '#9400d3',
+  darkorchid: '#9932cc', mediumorchid: '#ba55d3', rebeccapurple: '#663399', darkmagenta: '#8b008b',
+  red: '#ff0000', darkred: '#8b0000', maroon: '#800000', crimson: '#dc143c',
+  firebrick: '#b22222', indianred: '#cd5c5c', pink: '#ffc0cb', lightpink: '#ffb6c1',
+  hotpink: '#ff69b4', deeppink: '#ff1493', palevioletred: '#db7093', mediumvioletred: '#c71585'
 };
 
 window.normalizePmgHexColor = function(raw) {
   if (!raw || typeof raw !== 'string') return '';
   let c = raw.trim().toLowerCase();
   if (!c) return '';
+  if (window.PMG_NAMED_COLOR_HEX[c]) return window.PMG_NAMED_COLOR_HEX[c];
+  if (c.startsWith('rgb')) {
+    const m = c.match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/);
+    if (m) {
+      const toHex = n => Math.max(0, Math.min(255, parseInt(n, 10))).toString(16).padStart(2, '0');
+      return `#${toHex(m[1])}${toHex(m[2])}${toHex(m[3])}`;
+    }
+    return '';
+  }
   if (!c.startsWith('#')) c = '#' + c;
   if (/^#[0-9a-f]{3}$/.test(c)) {
     c = '#' + c[1] + c[1] + c[2] + c[2] + c[3] + c[3];
+  } else if (/^#[0-9a-f]{8}$/.test(c)) {
+    c = c.slice(0, 7);
   }
   return /^#[0-9a-f]{6}$/.test(c) ? c : '';
+};
+
+window.classifyPmgHexToActor = function(hex) {
+  if (!hex || !/^#[0-9a-f]{6}$/i.test(hex)) return '';
+  const low = hex.toLowerCase();
+  if (window.PMG_COLOR_ACTOR_MAP[low]) return window.PMG_COLOR_ACTOR_MAP[low];
+
+  const r = parseInt(low.slice(1, 3), 16);
+  const g = parseInt(low.slice(3, 5), 16);
+  const b = parseInt(low.slice(5, 7), 16);
+
+  // Ignorer les neutres (blanc, noir, gris)
+  const maxC = Math.max(r, g, b);
+  const minC = Math.min(r, g, b);
+  const deltaC = maxC - minC;
+  if (deltaC < 6) return '';
+
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const d = max - min;
+  const l = (max + min) / 2;
+  const s = d === 0 ? 0 : d / (1 - Math.abs(2 * l - 1));
+
+  if (s < 0.08 || l < 0.04 || l > 0.985) return '';
+
+  let h = 0;
+  if (max === rn) {
+    h = ((gn - bn) / d) % 6;
+  } else if (max === gn) {
+    h = (bn - rn) / d + 2;
+  } else {
+    h = (rn - gn) / d + 4;
+  }
+  h = Math.round(h * 60);
+  if (h < 0) h += 360;
+
+  // Vert (tous degrés : vert clair, pastel, menthe, émeraude, forêt, foncé) → CDD
+  if (h >= 75 && h < 170) return 'CDD';
+  // Bleu (tous degrés : cyan-bleu, ciel, pastel, azur, royal, marine, indigo-bleu) → DCI
+  if (h >= 170 && h < 252) return 'DCI';
+  // Violet + Rose / Rouge / Bordeaux (tous degrés : lavande, mauve, violet, pourpre, rose, bordeaux, rouge) → OPS
+  if (h >= 252 || h <= 16) return 'OPS';
+
+  return '';
 };
 
 window.extractPmgShapeColors = function(shapeEl) {
@@ -5437,7 +6818,8 @@ window.resolvePmgActorFromColors = function(colors) {
     .map(window.normalizePmgHexColor)
     .filter(Boolean);
   for (const hex of candidates) {
-    if (window.PMG_COLOR_ACTOR_MAP[hex]) return window.PMG_COLOR_ACTOR_MAP[hex];
+    const actor = window.classifyPmgHexToActor(hex);
+    if (actor) return actor;
   }
   return '';
 };
@@ -6322,15 +7704,25 @@ window.parseBpmnBatchForPmg = function(fileEntries) {
   }
 
   // 6. Identify Root (Parent) Processes (P1, P2, P3...)
-  let detectedRoots = [];
+  let uncalledProcesses = [];
   for (const [procId, procData] of processCatalog.entries()) {
     if (!allCalledElements.has(procId)) {
-      detectedRoots.push(procData);
+      uncalledProcesses.push(procData);
     }
   }
-  if (detectedRoots.length === 0) {
-    detectedRoots = Array.from(processCatalog.values());
+  if (uncalledProcesses.length === 0) {
+    uncalledProcesses = Array.from(processCatalog.values());
   }
+
+  // Distinguer les vrais projets/processus pères (orchestrateurs ayant au moins 1 sous-processus résolu dans le lot)
+  // des fichiers orphelins/isolés (0 sous-processus lié dans le lot, ex. ID appelé différent ou fichier hors arbre)
+  const orchestratorRoots = uncalledProcesses.filter(procData =>
+    (procData.callActivities || []).some(ca => ca.calledElement && processCatalog.has(ca.calledElement))
+  );
+  let detectedRoots = orchestratorRoots.length > 0 ? orchestratorRoots : uncalledProcesses;
+  const orphanProcesses = orchestratorRoots.length > 0
+    ? uncalledProcesses.filter(p => !orchestratorRoots.includes(p))
+    : [];
 
   // Support explicit user selection of parents
   let effectiveRoots = detectedRoots;
@@ -6370,21 +7762,46 @@ window.parseBpmnBatchForPmg = function(fileEntries) {
   const structuredActivities = [];
   const resolvedSubprocesses = new Set();
   const missingSubprocesses = [];
+  const projectSummaries = [];
+  const seenUniqueIds = new Set();
 
   effectiveRoots.forEach(rootProc => {
+    const projectLinkedSubs = new Set();
+    const projectSharedSubs = new Set();
+    const projectMissing = [];
+    let projectActCount = 0;
+    let projectMissingCount = 0;
+
     function traverseProcess(procId, currentLevel, parentNodeId, branchPath, rootParent, inheritedEntity, inheritedFromColor) {
       const proc = processCatalog.get(procId);
       if (!proc) {
-        missingSubprocesses.push({ calledElement: procId, calledBy: parentNodeId });
+        const missItem = { calledElement: procId, calledBy: parentNodeId, rootParentId: rootParent.id, rootParentName: rootParent.name };
+        missingSubprocesses.push(missItem);
+        projectMissing.push(missItem);
+        projectMissingCount++;
         return;
       }
 
       resolvedSubprocesses.add(procId);
+      if (procId !== rootParent.id) {
+        projectLinkedSubs.add(procId);
+        if (proc.isShared) projectSharedSubs.add(procId);
+      }
 
+      const localUidByActId = new Map();
       proc.activities.forEach(act => {
-        const uniqueHierarchicalId = `${rootParent.id}_${procId}_${act.id}`;
-        const effectiveParentId = act.embeddedParentId 
-          ? `${rootParent.id}_${procId}_${act.embeddedParentId}` 
+        const baseUid = `${rootParent.id}_${procId}_${act.id}`;
+        let uniqueHierarchicalId = baseUid;
+        if (seenUniqueIds.has(uniqueHierarchicalId)) {
+          let suffix = 2;
+          while (seenUniqueIds.has(`${baseUid}__${suffix}`)) suffix++;
+          uniqueHierarchicalId = `${baseUid}__${suffix}`;
+        }
+        seenUniqueIds.add(uniqueHierarchicalId);
+        localUidByActId.set(act.id, uniqueHierarchicalId);
+
+        const effectiveParentId = act.embeddedParentId
+          ? (localUidByActId.get(act.embeddedParentId) || `${rootParent.id}_${procId}_${act.embeddedParentId}`)
           : (parentNodeId || (currentLevel > 1 ? parentNodeId : ''));
         const effectiveLevel = act.embeddedParentId ? currentLevel + 1 : currentLevel;
 
@@ -6392,7 +7809,16 @@ window.parseBpmnBatchForPmg = function(fileEntries) {
         if (act.type === 'callactivity' && act.calledElement) {
           if (!processCatalog.has(act.calledElement)) {
             isMissingTarget = true;
-            missingSubprocesses.push({ calledElement: act.calledElement, calledBy: act.name });
+            const missItem = {
+              calledElement: act.calledElement,
+              calledBy: act.name,
+              processName: proc.name || procId,
+              rootParentId: rootParent.id,
+              rootParentName: rootParent.name
+            };
+            missingSubprocesses.push(missItem);
+            projectMissing.push(missItem);
+            projectMissingCount++;
           }
         }
 
@@ -6436,6 +7862,7 @@ window.parseBpmnBatchForPmg = function(fileEntries) {
         };
 
         structuredActivities.push(activityRecord);
+        projectActCount++;
 
         if (act.type === 'callactivity' && act.calledElement) {
           const childProcId = act.calledElement;
@@ -6452,6 +7879,19 @@ window.parseBpmnBatchForPmg = function(fileEntries) {
     }
 
     traverseProcess(rootProc.id, 1, '', rootProc.id, rootProc, '', false);
+
+    projectSummaries.push({
+      id: rootProc.id,
+      name: rootProc.name || rootProc.id,
+      fileName: rootProc.fileName || '',
+      versionTag: rootProc.versionTag || '',
+      platformVersion: rootProc.platformVersion || '',
+      linkedSubprocesses: Array.from(projectLinkedSubs),
+      sharedSubprocessesCount: projectSharedSubs.size,
+      activityCount: projectActCount,
+      missingCount: projectMissingCount,
+      missingSubprocesses: projectMissing
+    });
   });
 
   // Append any unresolved unlinked process at level 1
@@ -6514,6 +7954,8 @@ window.parseBpmnBatchForPmg = function(fileEntries) {
     rootProcess: effectiveRoots[0] || null,
     rootProcesses: effectiveRoots,
     allDetectedRoots: detectedRoots,
+    orphanProcesses,
+    projectSummaries,
     processCatalog,
     structuredActivities,
     sharedSubprocesses: sharedSubprocessesList,
@@ -6528,6 +7970,27 @@ window.populatePmgAllStepsFromBpmnBatch = function(batchResult) {
   window.pmgBatchResult = batchResult;
   window.pmgRootProcesses = batchResult.rootProcesses || [batchResult.rootProcess];
   window.pmgSharedSubprocesses = batchResult.sharedSubprocesses || [];
+
+  // Par défaut lors d'un import (1 ou N projets), afficher la vue globale englobant tous les projets
+  window.pmgSelectedProjectId = 'all';
+  window.pmgParentFilter = 'all';
+  if (window.pmgProjectMetadataById && typeof window.pmgProjectMetadataById === 'object') {
+    delete window.pmgProjectMetadataById['all'];
+  }
+  [
+    { inputId: 'pmgFilterStep3Parent', key: 'step3' },
+    { inputId: 'pmgFilterStep4Parent', key: 'step4' },
+    { inputId: 'pmgFilterStep5Parent', key: 'step5' }
+  ].forEach(({ inputId, key }) => {
+    const inp = document.getElementById(inputId);
+    if (inp) {
+      inp.value = '';
+      inp.classList.remove('has-filter');
+    }
+    if (window.pmgColFilters && window.pmgColFilters[key]) {
+      window.pmgColFilters[key].parent = '';
+    }
+  });
 
   const root = batchResult.rootProcess || (batchResult.rootProcesses && batchResult.rootProcesses[0]) || {};
   let activities = batchResult.structuredActivities || [];
@@ -6547,6 +8010,8 @@ window.populatePmgAllStepsFromBpmnBatch = function(batchResult) {
     userGroupWarning: a.userGroupWarning,
     inputs: a.inputs,
     outputs: a.outputs,
+    inputMappings: a.inputMappings || [],
+    outputMappings: a.outputMappings || [],
     realizationMode: a.realizationMode,
     applicableCase: a.applicableCase,
     gatewayConditions: Array.isArray(a.gatewayConditions) ? a.gatewayConditions.slice() : [],
@@ -6571,23 +8036,7 @@ window.populatePmgAllStepsFromBpmnBatch = function(batchResult) {
     orderIndex: a.orderIndex
   }));
 
-  const parentNamesTitle = batchResult.rootProcesses.length > 1
-    ? batchResult.rootProcesses.map((r, i) => `P${i + 1}: ${r.name}`).join(' & ')
-    : (root.name || '');
-
-  window.pmgProcessDetails = {
-    id: root.id || '',
-    name: parentNamesTitle || 'Processus Multi-Parents',
-    owner: '',
-    exporter: root.exporter ? `${root.exporter} ${root.exporterVersion || ''}`.trim() : '',
-    // Version = zeebe:versionTag du process parent (plus de placeholder v1.0.0)
-    version: root.versionTag || '',
-    // Plateforme = modeler:executionPlatform + executionPlatformVersion
-    platformVersion: root.platformVersion || [root.executionPlatform, root.executionPlatformVersion].filter(Boolean).join(' ').trim(),
-    badges: batchResult.rootProcesses.length > 1 ? `Multi-Parents (${batchResult.rootProcesses.length})` : 'CDD / CPE / SGP / SP0',
-    defaultFille: '',
-    desc: root.description || `Cartographie multi-processus (${batchResult.rootProcesses.length} parents, ${batchResult.structuredActivities.length} activités).`
-  };
+  window.pmgProcessDetails = window.buildPmgMetadataForScope(batchResult, 'all', activities);
 
   if (document.getElementById('pmgProcessNameStep')) document.getElementById('pmgProcessNameStep').value = window.pmgProcessDetails.name;
   if (document.getElementById('pmgProcessIdStep')) document.getElementById('pmgProcessIdStep').value = window.pmgProcessDetails.id;
@@ -6602,8 +8051,9 @@ window.populatePmgAllStepsFromBpmnBatch = function(batchResult) {
 
   if (window.renderPmgParentFilterBar) window.renderPmgParentFilterBar();
   if (window.pmgUiViewMode === 'camunda') {
+    window.pmgCamundaSelectedProject = null;
     window.pmgCamundaSelectedFile = null;
-    window.pmgCamundaPopulateFileSelect();
+    window.pmgCamundaPopulateFileSelect(true);
     window.pmgCamundaLoadSelectedFile();
   } else if (window.renderPmgVisualTree) {
     window.renderPmgVisualTree(activities);
@@ -6643,11 +8093,55 @@ window.renderPmgStep1Kpis = function() {
   if (!container) return;
 
   const details = window.pmgProcessDetails || {};
-  const fields = [details.name, details.id, details.owner, details.exporter, details.version, details.platformVersion, details.desc];
-  const filledCount = fields.filter(f => f && f.trim().length > 0).length;
+  const fields = [
+    details.name,
+    details.id,
+    details.owner,
+    details.exporter,
+    details.version,
+    details.platformVersion,
+    details.badges,
+    details.defaultFille,
+    details.desc
+  ];
+  const filledCount = fields.filter(f => f && String(f).trim().length > 0).length;
   const pct = Math.round((filledCount / fields.length) * 100);
 
-  const acts = window.pmgTempSubprocesses || window.pmgActivities || [];
+  const acts = typeof window.getPmgProjectScopedActivities === 'function'
+    ? window.getPmgProjectScopedActivities()
+    : (window.pmgTempSubprocesses || window.pmgActivities || []);
+  const isScoped = window.pmgSelectedProjectId && window.pmgSelectedProjectId !== 'all';
+  const batch = window.pmgBatchResult || {};
+  const roots = (batch.rootProcesses && batch.rootProcesses.length)
+    ? batch.rootProcesses
+    : (batch.rootProcess ? [batch.rootProcess] : []);
+  const isGlobalMulti = !isScoped && roots.length > 1;
+
+  const rootCardLabel = isGlobalMulti ? 'Projets Importés (Global)' : 'Processus Racine';
+  const rootCardVal = isGlobalMulti
+    ? `${roots.length} projets (${roots.map((_, i) => `P${i + 1}`).join(', ')})`
+    : (details.name ? (details.name.length > 20 ? details.name.substring(0, 18) + '...' : details.name) : 'Non défini');
+  const rootCardTitle = isGlobalMulti
+    ? roots.map((r, i) => `P${i + 1}: ${r.name} (${r.id})`).join(' | ')
+    : (details.name || '');
+  const rootNamesSub = roots.map(r => r.name).join(' · ');
+  const rootCardSub = isGlobalMulti
+    ? `${batch.parsedFilesCount || 0} fichiers BPMN · ${escHtml(rootNamesSub.length > 34 ? rootNamesSub.substring(0, 32) + '...' : rootNamesSub)}`
+    : `ID: <code>${escHtml(details.id || 'N/A')}</code>`;
+  const actsSub = isScoped
+    ? 'Activités du projet sélectionné'
+    : (isGlobalMulti ? `Total combiné sur ${roots.length} projets` : 'Prêtes pour arborescence');
+  const exporterRaw = String(details.exporter || '').trim();
+  const exporterParts = exporterRaw ? exporterRaw.split(' | ').map(s => s.trim()).filter(Boolean) : [];
+  const exporterHtml = exporterParts.length > 1
+    ? exporterParts.map(p => `<div style="line-height:1.3;">${escHtml(p)}</div>`).join('')
+    : escHtml(exporterRaw || '—');
+  const versionRaw = String(details.version || '').trim();
+  const platformRaw = String(details.platformVersion || '').trim();
+  const isMultiMetaLine = exporterParts.length > 1 || versionRaw.includes(' | ') || platformRaw.includes(' | ') || versionRaw.length > 18 || platformRaw.length > 26;
+  const modelerSubHtml = isMultiMetaLine
+    ? `<div style="line-height:1.35;"><strong>Process :</strong> ${escHtml(versionRaw || '—')}</div><div style="line-height:1.35;"><strong>Plateforme :</strong> ${escHtml(platformRaw || '—')}</div>`
+    : `Process : ${escHtml(versionRaw || '—')} · Plateforme : ${escHtml(platformRaw || '—')}`;
 
   container.innerHTML = `
     <div class="pmg-kpi-item">
@@ -6655,20 +8149,20 @@ window.renderPmgStep1Kpis = function() {
       <div class="pmg-kpi-val" style="color:${pct >= 70 ? 'var(--ok)' : 'var(--warn)'}">${pct}%</div>
       <div class="pmg-kpi-sub">${filledCount} / ${fields.length} champs renseignés</div>
     </div>
-    <div class="pmg-kpi-item">
-      <div class="pmg-kpi-label">Processus Racine</div>
-      <div class="pmg-kpi-val" style="font-size:15px; color:var(--brand-primary);">${escHtml(details.name ? (details.name.length > 20 ? details.name.substring(0, 18) + '...' : details.name) : 'Non défini')}</div>
-      <div class="pmg-kpi-sub">ID: <code>${escHtml(details.id || 'N/A')}</code></div>
+    <div class="pmg-kpi-item" title="${escAttr(rootCardTitle)}">
+      <div class="pmg-kpi-label">${rootCardLabel}</div>
+      <div class="pmg-kpi-val" style="font-size:15px; color:var(--brand-primary);">${escHtml(rootCardVal)}</div>
+      <div class="pmg-kpi-sub">${rootCardSub}</div>
     </div>
     <div class="pmg-kpi-item">
       <div class="pmg-kpi-label">Activités Détectées</div>
       <div class="pmg-kpi-val" style="color:var(--ok);">${acts.length}</div>
-      <div class="pmg-kpi-sub">Prêtes pour arborescence</div>
+      <div class="pmg-kpi-sub">${actsSub}</div>
     </div>
-    <div class="pmg-kpi-item">
+    <div class="pmg-kpi-item" title="${escAttr([exporterRaw, versionRaw ? 'Process : ' + versionRaw : '', platformRaw ? 'Plateforme : ' + platformRaw : ''].filter(Boolean).join(' — '))}">
       <div class="pmg-kpi-label">Outil Modélisateur</div>
-      <div class="pmg-kpi-val" style="font-size:13.5px; color:#64748b;">${escHtml(details.exporter ? (details.exporter.length > 22 ? details.exporter.substring(0, 20) + '...' : details.exporter) : 'Camunda Modeler')}</div>
-      <div class="pmg-kpi-sub">Process : ${escHtml(details.version || '—')} · Plateforme : ${escHtml(details.platformVersion || '—')}</div>
+      <div class="pmg-kpi-val" style="font-size:${exporterParts.length > 1 ? '12px' : '13.5px'}; color:#64748b; line-height:1.3;">${exporterHtml}</div>
+      <div class="pmg-kpi-sub" style="margin-top:4px;">${modelerSubHtml}</div>
     </div>
   `;
 };
@@ -6683,7 +8177,18 @@ window.renderPmgStep2Kpis = function() {
     return;
   }
 
-  const treeMax = window.getPmgTreeMaxLevel(acts);
+  const batch = window.pmgBatchResult || {};
+  const roots = (batch.rootProcesses && batch.rootProcesses.length)
+    ? batch.rootProcesses
+    : (batch.rootProcess ? [batch.rootProcess] : []);
+  const isGlobalMulti = (!window.pmgSelectedProjectId || window.pmgSelectedProjectId === 'all')
+    && (!window.pmgParentFilter || window.pmgParentFilter === 'all')
+    && roots.length > 1;
+
+  const scopedActsForMax = typeof window.getPmgProjectScopedActivities === 'function'
+    ? window.getPmgProjectScopedActivities()
+    : acts;
+  const treeMax = window.getPmgTreeMaxLevel(scopedActsForMax.length ? scopedActsForMax : acts);
   // Clamp si l'arbre a moins de niveaux que la limite mémorisée
   if (window.pmgMaxDisplayLevel != null && window.pmgMaxDisplayLevel > treeMax) {
     window.pmgMaxDisplayLevel = treeMax;
@@ -6708,6 +8213,16 @@ window.renderPmgStep2Kpis = function() {
     levelOpts += `<option value="${n}"${sel}>Jusqu'au niveau ${n}</option>`;
   }
 
+  let perProjectDepthHtml = '';
+  if (isGlobalMulti) {
+    const chips = roots.map((r, idx) => {
+      const projActs = acts.filter(a => a && a.rootParentId === r.id);
+      const projMax = projActs.length ? window.getPmgTreeMaxLevel(projActs) : 0;
+      return `<span class="pmg-depth-proj-chip" title="${escAttr(`P${idx + 1} : ${r.name || r.id} — ${projMax} niveau(x)`)}"><strong>P${idx + 1}</strong> Niv. ${projMax}</span>`;
+    }).join('');
+    perProjectDepthHtml = `<div class="pmg-depth-per-project">${chips}</div>`;
+  }
+
   container.innerHTML = `
     <div class="pmg-kpi-item">
       <div class="pmg-kpi-label">Volume Affiché &amp; Export</div>
@@ -6722,6 +8237,7 @@ window.renderPmgStep2Kpis = function() {
           ${levelOpts}
         </select>
       </label>
+      ${perProjectDepthHtml}
       <div class="pmg-kpi-sub">${isLimited ? 'Niveaux &gt; ' + displayMax + ' masqués (toutes étapes)' : 'Hiérarchie active'}</div>
     </div>
     <div class="pmg-kpi-item">
@@ -6741,7 +8257,9 @@ window.renderPmgStep3Kpis = function() {
   const container = document.getElementById('pmgStep3Kpis');
   if (!container) return;
 
-  const acts = window.pmgTempSubprocesses || window.pmgActivities || [];
+  const acts = typeof window.getPmgProjectScopedActivities === 'function'
+    ? window.getPmgProjectScopedActivities()
+    : (window.pmgTempSubprocesses || window.pmgActivities || []);
   if (acts.length === 0) return;
 
   const userTasks = acts.filter(a => (a.type || '').toLowerCase().includes('user'));
@@ -6782,7 +8300,9 @@ window.renderPmgStep4Kpis = function() {
   const container = document.getElementById('pmgStep4Kpis');
   if (!container) return;
 
-  const acts = window.pmgTempSubprocesses || window.pmgActivities || [];
+  const acts = typeof window.getPmgProjectScopedActivities === 'function'
+    ? window.getPmgProjectScopedActivities()
+    : (window.pmgTempSubprocesses || window.pmgActivities || []);
   if (acts.length === 0) return;
 
   const uniqueInputs = new Set();
@@ -6835,7 +8355,9 @@ window.renderPmgStep5Kpis = function() {
   const container = document.getElementById('pmgStep5Kpis');
   if (!container) return;
 
-  const acts = window.pmgTempSubprocesses || window.pmgActivities || [];
+  const acts = typeof window.getPmgProjectScopedActivities === 'function'
+    ? window.getPmgProjectScopedActivities()
+    : (window.pmgTempSubprocesses || window.pmgActivities || []);
   if (acts.length === 0) return;
 
   const modeCounts = {};
@@ -6850,7 +8372,11 @@ window.renderPmgStep5Kpis = function() {
   });
 
   const caseCoverage = acts.length > 0 ? Math.round((actsWithCase / acts.length) * 100) : 0;
-  const docCoverage = acts.length > 0 ? Math.round((actsWithComment / acts.length) * 100) : 0;
+  const docPctRaw = acts.length > 0 ? (actsWithComment / acts.length) * 100 : 0;
+  const docPctRounded1 = Math.round(docPctRaw * 10) / 10;
+  const docCoverageLabel = Number.isInteger(docPctRounded1)
+    ? `${docPctRounded1}%`
+    : `${docPctRounded1.toFixed(1)}%`;
 
   container.innerHTML = `
     <div class="pmg-kpi-item">
@@ -6869,8 +8395,8 @@ window.renderPmgStep5Kpis = function() {
     </div>
     <div class="pmg-kpi-item">
       <div class="pmg-kpi-label">Documentation &amp; Notes</div>
-      <div class="pmg-kpi-val" style="color:${docCoverage >= 50 ? 'var(--ok)' : '#64748b'};">${actsWithComment} (${docCoverage}%)</div>
-      <div class="pmg-kpi-sub">Balises documentation</div>
+      <div class="pmg-kpi-val" style="color:${docPctRaw >= 50 ? 'var(--ok)' : '#64748b'};">${docCoverageLabel}</div>
+      <div class="pmg-kpi-sub">${actsWithComment} / ${acts.length} commentaires renseignés</div>
     </div>
     <div class="pmg-kpi-item">
       <div class="pmg-kpi-label">Statut Global PMG</div>
@@ -6926,18 +8452,181 @@ window.renderPmgBatchSummary = function(batchResult) {
     `;
   }
 
+  const projects = Array.isArray(batchResult.projectSummaries) && batchResult.projectSummaries.length > 0
+    ? batchResult.projectSummaries
+    : (batchResult.rootProcesses || (batchResult.rootProcess ? [batchResult.rootProcess] : [])).map(r => ({
+        id: r.id,
+        name: r.name || r.id,
+        fileName: r.fileName || '',
+        versionTag: r.versionTag || '',
+        platformVersion: r.platformVersion || '',
+        linkedSubprocesses: [],
+        sharedSubprocessesCount: 0,
+        activityCount: batchResult.structuredActivities.filter(a => a.rootParentId === r.id).length,
+        missingCount: 0
+      }));
+  const isMultiProject = projects.length > 1;
+  const headerSubtitle = isMultiProject
+    ? `<strong style="color: var(--brand-primary);">${projects.length} projets BPMN chargés</strong> dans le même volet (${projects.map((p, i) => `P${i + 1}: ${escHtml(p.name)}`).join(' • ')})`
+    : `Processus Racine détecté : <strong style="color: var(--brand-primary);">${escHtml(batchResult.rootProcess?.name || '')}</strong> (<code>${escHtml(batchResult.rootProcess?.id || '')}</code>)`;
+
+  const projectCardsHtml = projects.length > 0 ? `
+    <div class="pmg-multiproject-grid">
+      ${projects.map((proj, idx) => {
+        const subCount = (proj.linkedSubprocesses || []).length;
+        const metaParts = [];
+        if (proj.versionTag) metaParts.push(`<span class="pmg-project-meta-tag">${escHtml(proj.versionTag)}</span>`);
+        if (proj.platformVersion) metaParts.push(`<span class="pmg-project-meta-tag">${escHtml(proj.platformVersion)}</span>`);
+        const sharedBadge = proj.sharedSubprocessesCount > 0
+          ? `<span class="pmg-project-shared-tag" title="Sous-processus partagés avec un autre projet">🔗 ${proj.sharedSubprocessesCount} partagé${proj.sharedSubprocessesCount > 1 ? 's' : ''}</span>`
+          : '';
+        const removeBtn = projects.length > 1
+          ? `<button type="button" class="pmg-project-remove-btn" onclick="removePmgProject('${escAttr(proj.id)}')" title="Retirer ce projet du lot" aria-label="Retirer ce projet">✕</button>`
+          : '';
+        const projMissing = Array.isArray(proj.missingSubprocesses)
+          ? proj.missingSubprocesses
+          : (batchResult.missingSubprocesses || []).filter(m => m.rootParentId === proj.id);
+        const projMissingHtml = projMissing.length > 0
+          ? `<details class="pmg-missing-ca-collapse" style="margin-top: 6px; padding: 7px 10px; background: rgba(245, 158, 11, 0.1); border-left: 3px solid var(--warn); border-radius: 6px; font-size: 11.5px; color: var(--warn);">
+              <summary class="pmg-missing-ca-summary" style="cursor: pointer; user-select: none; list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                <span>⚠️ <strong>${projMissing.length} Call Activity cible(s) non trouvée(s)</strong> — cliquer pour afficher</span>
+                <span class="pmg-missing-ca-chevron" aria-hidden="true">▼</span>
+              </summary>
+              <ul style="margin: 8px 0 0; padding: 0 0 0 18px; max-height: 180px; overflow-y: auto; color: var(--text-secondary);">
+                ${projMissing.map(m => `<li style="margin: 0 0 5px; line-height: 1.4;"><code>${escHtml(m.calledElement)}</code> <span style="opacity:0.85;">(appelé par <em>${escHtml(m.calledBy)}</em>)</span></li>`).join('')}
+              </ul>
+            </details>`
+          : '';
+        const isSelected = window.pmgSelectedProjectId === proj.id;
+        const selectedBadge = isSelected
+          ? `<span class="pmg-project-active-tag">✓ Actif</span>`
+          : '';
+        return `
+          <div class="pmg-project-card ${isSelected ? 'is-selected' : ''}" onclick="if(!event.target.closest('button, details, summary, ul')) selectPmgProject('${escAttr(proj.id)}', 1);" title="Cliquer pour sélectionner ce projet et afficher ses 5 étapes">
+            <div class="pmg-project-card-top">
+              <div class="pmg-project-card-identity">
+                <span class="pmg-project-index-pill">P${idx + 1}</span>
+                <div class="pmg-project-card-text">
+                  <div class="pmg-project-card-title" title="${escAttr(proj.name)}">${escHtml(proj.name)} ${selectedBadge}</div>
+                  <div class="pmg-project-card-id" title="${escAttr(proj.id)}"><code>${escHtml(proj.id)}</code></div>
+                </div>
+              </div>
+              <div class="pmg-project-card-actions">
+                <button type="button" class="btn-ghost pmg-project-focus-btn" onclick="focusPmgProject('${escAttr(proj.id)}')" title="Filtrer et afficher l'arborescence de ce projet">🎯 Voir l'arbre</button>
+                ${removeBtn}
+              </div>
+            </div>
+            <div class="pmg-project-card-stats">
+              <span>🔗 <strong>${subCount}</strong> sous-processus lié${subCount > 1 ? 's' : ''}</span>
+              <span>⚡ <strong>${proj.activityCount}</strong> activité${proj.activityCount > 1 ? 's' : ''}</span>
+              ${projMissing.length === 0 ? '<span style="color:var(--ok); font-weight:600;">✅ 0 warning</span>' : `<span style="color:var(--warn); font-weight:600;">⚠️ ${projMissing.length} warning${projMissing.length > 1 ? 's' : ''}</span>`}
+              ${sharedBadge}
+              ${metaParts.join('')}
+            </div>
+            ${projMissingHtml}
+          </div>
+        `;
+      }).join('')}
+    </div>
+  ` : '';
+
+  const orphanList = Array.isArray(batchResult.orphanProcesses) ? batchResult.orphanProcesses : [];
+  const orphansHtml = orphanList.length > 0
+    ? `<details class="pmg-missing-ca-collapse" style="margin-top: 10px; padding: 8px 12px; background: rgba(100, 116, 139, 0.08); border-left: 3px solid #64748b; border-radius: 6px; font-size: 11.5px; color: var(--text-secondary);">
+        <summary class="pmg-missing-ca-summary" style="cursor: pointer; user-select: none; list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+          <span>📎 <strong>${orphanList.length} processus non relié${orphanList.length > 1 ? 's' : ''} (orphelin${orphanList.length > 1 ? 's' : ''})</strong> — non appelé${orphanList.length > 1 ? 's' : ''} par un Call Activity du lot</span>
+          <span class="pmg-missing-ca-chevron" aria-hidden="true">▼</span>
+        </summary>
+        <ul style="margin: 8px 0 0; padding: 0 0 0 18px; max-height: 180px; overflow-y: auto; color: var(--text-secondary);">
+          ${orphanList.map(o => `<li style="margin: 0 0 5px; line-height: 1.4;"><strong>${escHtml(o.name || o.id)}</strong> (<code>${escHtml(o.id)}</code>)${o.fileName ? ` — <em>${escHtml(o.fileName)}</em>` : ''}</li>`).join('')}
+        </ul>
+      </details>`
+    : '';
+
+  const activeProj = (window.pmgSelectedProjectId && window.pmgSelectedProjectId !== 'all')
+    ? projects.find(p => p.id === window.pmgSelectedProjectId) || null
+    : null;
+  const metricActs = activeProj
+    ? batchResult.structuredActivities.filter(a => a && a.rootParentId === activeProj.id)
+    : batchResult.structuredActivities;
+  const metricTotalActs = metricActs.length;
+  const metricUniqueLanes = new Set(
+    metricActs.map(a => a.entity).filter(e => e && e !== 'Non défini')
+  );
+  const metricIoVars = new Set();
+  metricActs.forEach(a => {
+    (a.inputs || []).forEach(v => {
+      const clean = getVarName(v);
+      if (clean) metricIoVars.add(clean);
+    });
+    (a.outputs || []).forEach(v => {
+      const clean = getVarName(v);
+      if (clean) metricIoVars.add(clean);
+    });
+  });
+  let metricFilesCount = batchResult.parsedFilesCount;
+  let metricSubprocsCount = subprocsCount;
+  if (activeProj) {
+    const projFiles = new Set();
+    if (activeProj.fileName) projFiles.add(activeProj.fileName);
+    const catalog = batchResult.processCatalog || new Map();
+    (activeProj.linkedSubprocesses || []).forEach(spId => {
+      const sp = catalog.get(spId);
+      if (sp && sp.fileName) projFiles.add(sp.fileName);
+    });
+    metricActs.forEach(a => {
+      if (a && a.fileName) projFiles.add(a.fileName);
+    });
+    metricFilesCount = projFiles.size || 1;
+    metricSubprocsCount = (activeProj.linkedSubprocesses || []).length;
+  }
+
+  const activeLabel = activeProj
+    ? (() => {
+        const idx = projects.findIndex(p => p.id === activeProj.id);
+        const shortName = activeProj.name.length > 24 ? activeProj.name.substring(0, 22) + '…' : activeProj.name;
+        return `P${idx + 1} : ${shortName}`;
+      })()
+    : `Tous (${projects.length})`;
+
+  const projectMenuItems = [
+    `<button type="button" class="pmg-summary-project-option ${!activeProj ? 'is-active' : ''}" onclick="event.stopPropagation(); closePmgSummaryProjectMenu(); selectPmgProject('all', 1, false);">
+      <span class="pmg-summary-opt-left">
+        <span class="pmg-summary-opt-pill pmg-summary-opt-pill--all">🌐</span>
+        <span class="pmg-summary-opt-name">Tous les projets (${projects.length})</span>
+      </span>
+      <span class="pmg-summary-opt-right">${!activeProj ? '✓' : ''}</span>
+    </button>`,
+    ...projects.map((p, i) => {
+      const isAct = activeProj && activeProj.id === p.id;
+      return `<button type="button" class="pmg-summary-project-option ${isAct ? 'is-active' : ''}" onclick="event.stopPropagation(); closePmgSummaryProjectMenu(); selectPmgProject('${escAttr(p.id)}', 1, false);" title="${escAttr(p.name)}">
+        <span class="pmg-summary-opt-left">
+          <span class="pmg-summary-opt-pill">P${i + 1}</span>
+          <span class="pmg-summary-opt-name">${escHtml(p.name)}</span>
+        </span>
+        <span class="pmg-summary-opt-right">${p.activityCount} act.${isAct ? ' ✓' : ''}</span>
+      </button>`;
+    })
+  ].join('');
+
   container.innerHTML = `
     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px; margin-bottom: 12px;">
       <div style="display: flex; align-items: center; gap: 10px;">
-        <span style="font-size: 18px;">📊</span>
+        <span style="font-size: 18px;">${isMultiProject ? '🗂️' : '📊'}</span>
         <div>
-          <strong style="font-size: 14px; color: var(--text-primary);">Synthèse de l'Analyse BPMN One-Shot</strong>
+          <strong style="font-size: 14px; color: var(--text-primary);">${isMultiProject ? 'Synthèse Multi-Projets BPMN' : "Synthèse de l'Analyse BPMN One-Shot"}</strong>
           <div style="font-size: 12px; color: var(--text-secondary);">
-            Processus Racine détecté : <strong style="color: var(--brand-primary);">${escHtml(batchResult.rootProcess.name)}</strong> (<code>${escHtml(batchResult.rootProcess.id)}</code>)
+            ${headerSubtitle}
           </div>
         </div>
       </div>
       <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+        ${isMultiProject && window.pmgSelectedProjectId && window.pmgSelectedProjectId !== 'all'
+          ? `<button type="button" class="btn-ghost" style="padding: 9px 14px; font-size: 12.5px;" onclick="selectPmgProject('all', 1, false)" title="Afficher tous les projets combinés dans les 5 étapes">🌐 Tous les projets</button>`
+          : ''}
+        <button type="button" class="btn-ghost pmg-io-copy-btn" style="padding: 9px 14px; font-size: 12.5px;" onclick="triggerPmgAddProjectFiles()" title="Importer des fichiers BPMN supplémentaires dans ce même volet PMG">
+          ➕ Ajouter un projet BPMN
+        </button>
         <button class="btn-primary" style="padding: 9px 18px; font-size: 12.5px; font-weight: 700; box-shadow: 0 2px 10px rgba(0, 156, 215, 0.25); display: flex; align-items: center; gap: 8px;" onclick="validatePmgStep5AndFinish()">
           ⚡ Générer la Matrice PMG Directement (1-Clic)
           <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2.5" fill="none">
@@ -6947,35 +8636,50 @@ window.renderPmgBatchSummary = function(batchResult) {
       </div>
     </div>
 
-    <!-- Badges Métriques -->
-    <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px;">
-      <div style="background: var(--bg-card); padding: 8px 14px; border-radius: var(--border-radius-sm); border: 1px solid var(--border-color); font-size: 12px; display: flex; align-items: center; gap: 6px;">
-        📁 Fichiers BPMN : <strong>${batchResult.parsedFilesCount}</strong>
+    <!-- Badges Métriques (dynamiques selon le projet choisi) -->
+    <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; align-items: center;">
+      <div class="pmg-summary-project-dropdown" id="pmgSummaryProjectDropdown">
+        <button type="button" id="pmgSummaryProjectSelect" class="pmg-summary-project-pill ${activeProj ? 'is-filtered' : ''}" onclick="event.stopPropagation(); togglePmgSummaryProjectMenu();" aria-haspopup="listbox" aria-expanded="false" title="Choisir un projet pour filtrer les métriques et les 5 étapes">
+          <span>🗂️ Projets (Pères) :</span>
+          <strong class="pmg-summary-project-label">${escHtml(activeLabel)}</strong>
+          <span class="pmg-summary-project-caret" aria-hidden="true">▾</span>
+        </button>
+        <div id="pmgSummaryProjectMenu" class="pmg-summary-project-menu" role="listbox" hidden>
+          ${projectMenuItems}
+        </div>
       </div>
       <div style="background: var(--bg-card); padding: 8px 14px; border-radius: var(--border-radius-sm); border: 1px solid var(--border-color); font-size: 12px; display: flex; align-items: center; gap: 6px;">
-        🔗 Sous-processus reliés : <strong style="color: var(--brand-primary);">${subprocsCount}</strong>
+        📁 Fichiers BPMN : <strong>${metricFilesCount}</strong>
       </div>
       <div style="background: var(--bg-card); padding: 8px 14px; border-radius: var(--border-radius-sm); border: 1px solid var(--border-color); font-size: 12px; display: flex; align-items: center; gap: 6px;">
-        ⚡ Total Activités : <strong style="color: var(--ok);">${totalActs}</strong>
+        🔗 Sous-processus reliés : <strong style="color: var(--brand-primary);">${metricSubprocsCount}</strong>
       </div>
       <div style="background: var(--bg-card); padding: 8px 14px; border-radius: var(--border-radius-sm); border: 1px solid var(--border-color); font-size: 12px; display: flex; align-items: center; gap: 6px;">
-        🔄 Variables I/O : <strong>${totalIoVars.size}</strong>
+        ⚡ Total Activités : <strong style="color: var(--ok);">${metricTotalActs}</strong>
       </div>
       <div style="background: var(--bg-card); padding: 8px 14px; border-radius: var(--border-radius-sm); border: 1px solid var(--border-color); font-size: 12px; display: flex; align-items: center; gap: 6px;">
-        👥 Acteurs : <strong title="DCI / CDD / OPS détectés via codes couleur des activités">${uniqueLanes.size}</strong>
+        🔄 Variables I/O : <strong>${metricIoVars.size}</strong>
+      </div>
+      <div style="background: var(--bg-card); padding: 8px 14px; border-radius: var(--border-radius-sm); border: 1px solid var(--border-color); font-size: 12px; display: flex; align-items: center; gap: 6px;">
+        👥 Acteurs : <strong title="DCI / CDD / OPS détectés via codes couleur des activités">${metricUniqueLanes.size}</strong>
       </div>
     </div>
-    ${missingHtml}
+    ${projectCardsHtml}
+    ${orphansHtml}
+    ${projects.length === 0 ? missingHtml : ''}
   `;
 };
 
 window.loadPmgDemoBpmnSuite = function() {
   const parent1Bpmn = `<?xml version="1.0" encoding="UTF-8"?>
-<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn" xmlns:zeebe="http://camunda.org/schema/1.0/zeebe" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" id="Def_Orchestration" targetNamespace="http://bpmn.io/schema/bpmn" exporter="Camunda Modeler" exporterVersion="5.14.0">
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:modeler="http://camunda.org/schema/modeler/1.0" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" id="Def_Orchestration" targetNamespace="http://bpmn.io/schema/bpmn" exporter="Camunda Modeler" exporterVersion="5.44.0" modeler:executionPlatform="Camunda Cloud" modeler:executionPlatformVersion="8.8.0">
   <bpmn:collaboration id="Collaboration_Parent1">
     <bpmn:participant id="Participant_Commerce" name="Direction Commerciale &amp; Ventes" processRef="Process_Orchestration_Commande" />
   </bpmn:collaboration>
   <bpmn:process id="Process_Orchestration_Commande" name="P1 : Orchestration Traitement Commande Client" isExecutable="true">
+    <bpmn:extensionElements>
+      <zeebe:versionTag value="version 2.1.0" />
+    </bpmn:extensionElements>
     <bpmn:documentation>Processus parent principal d'orchestration pour le traitement et la livraison des commandes clients.</bpmn:documentation>
     <bpmn:laneSet id="LaneSet_1">
       <bpmn:lane id="Lane_Adv" name="Administration des Ventes (ADV)">
@@ -7033,11 +8737,14 @@ window.loadPmgDemoBpmnSuite = function() {
 </bpmn:definitions>`;
 
   const parent2Bpmn = `<?xml version="1.0" encoding="UTF-8"?>
-<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn" xmlns:zeebe="http://camunda.org/schema/1.0/zeebe" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" id="Def_SAV" targetNamespace="http://bpmn.io/schema/bpmn" exporter="Camunda Modeler" exporterVersion="5.14.0">
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:camunda="http://camunda.org/schema/1.0/bpmn" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:modeler="http://camunda.org/schema/modeler/1.0" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" id="Def_SAV" targetNamespace="http://bpmn.io/schema/bpmn" exporter="Camunda Modeler" exporterVersion="5.44.0" modeler:executionPlatform="Camunda Cloud" modeler:executionPlatformVersion="8.8.0">
   <bpmn:collaboration id="Collaboration_SAV">
     <bpmn:participant id="Participant_SAV" name="Service Après-Vente &amp; Relations Clients" processRef="Process_SAV_Gestion_Retours" />
   </bpmn:collaboration>
   <bpmn:process id="Process_SAV_Gestion_Retours" name="P2 : Service Après-Vente &amp; Retours Matériel" isExecutable="true">
+    <bpmn:extensionElements>
+      <zeebe:versionTag value="version 1.4.0" />
+    </bpmn:extensionElements>
     <bpmn:documentation>Processus parent pour la gestion des demandes de réclamation, retours SAV, avoirs financiers et renvois logistiques.</bpmn:documentation>
     <bpmn:laneSet id="LaneSet_SAV">
       <bpmn:lane id="Lane_ConseillerSAV" name="Conseillers SAV N1/N2">
@@ -7105,8 +8812,8 @@ window.loadPmgDemoBpmnSuite = function() {
       <bpmn:documentation>Revue manuelle effectuée uniquement en cas d'alerte fraude.</bpmn:documentation>
       <bpmn:extensionElements>
         <camunda:inputOutput>
-          <camunda:inputParameter name="dossierRisqueId">${orderId}</camunda:inputParameter>
-          <camunda:outputParameter name="decisionValidation">${approvedByAuditor}</camunda:outputParameter>
+          <camunda:inputParameter name="dossierRisqueId">\${orderId}</camunda:inputParameter>
+          <camunda:outputParameter name="decisionValidation">\${approvedByAuditor}</camunda:outputParameter>
         </camunda:inputOutput>
       </bpmn:extensionElements>
     </bpmn:userTask>
@@ -7197,22 +8904,23 @@ window.loadPmgDemoBpmnSuite = function() {
 </bpmn:definitions>`;
 
   const mockFiles = [
-    { name: '1_Process_P1_Commande.bpmn', content: parent1Bpmn },
-    { name: '2_Process_P2_SAV_Retours.bpmn', content: parent2Bpmn },
-    { name: '3_Process_SP1_Validation_Risque.bpmn', content: subRisqueBpmn },
-    { name: '4_Process_SP2_Paiement_Facturation.bpmn', content: subPaiementBpmn },
-    { name: '5_Process_SP3_Expedition_Logistique.bpmn', content: subShippingBpmn }
+    { fileName: '1_Process_P1_Commande.bpmn', name: '1_Process_P1_Commande.bpmn', content: parent1Bpmn },
+    { fileName: '2_Process_P2_SAV_Retours.bpmn', name: '2_Process_P2_SAV_Retours.bpmn', content: parent2Bpmn },
+    { fileName: '3_Process_SP1_Validation_Risque.bpmn', name: '3_Process_SP1_Validation_Risque.bpmn', content: subRisqueBpmn },
+    { fileName: '4_Process_SP2_Paiement_Facturation.bpmn', name: '4_Process_SP2_Paiement_Facturation.bpmn', content: subPaiementBpmn },
+    { fileName: '5_Process_SP3_Expedition_Logistique.bpmn', name: '5_Process_SP3_Expedition_Logistique.bpmn', content: subShippingBpmn }
   ];
 
   window.pmgCurrentFileEntries = mockFiles;
+  window.pmgIsDemoBatch = true;
   window.pmgExplicitParents = null; // Auto detect
   const batchResult = window.parseBpmnBatchForPmg(mockFiles);
   window.populatePmgAllStepsFromBpmnBatch(batchResult);
 
   const uploadTitle = document.getElementById('uploadTitlePmgOneShot');
   const uploadSub = document.getElementById('uploadSubPmgOneShot');
-  if (uploadTitle) uploadTitle.textContent = `✨ Démo Multi-Parents & Sous-Processus Partagés chargée (5 processus)`;
-  if (uploadSub) uploadSub.textContent = `2 Parents détectés (P1 Commande, P2 SAV) • 2 Sous-processus Partagés (Paiement, Expédition)`;
+  if (uploadTitle) uploadTitle.textContent = `✨ Démo Multi-Projets BPMN chargée (2 projets • 5 fichiers)`;
+  if (uploadSub) uploadSub.textContent = `2 Projets Pères détectés (P1 Commande, P2 SAV) • 3 Sous-processus liés dont 2 Partagés (Paiement, Expédition)`;
 };
 
 let pmgListenersRegistered = false;
@@ -7229,7 +8937,10 @@ window.initPmgModule = function() {
 
   if (fileInputOneShot) {
     fileInputOneShot.addEventListener('change', e => {
-      window.handlePmgOneShotBpmnFiles(e.target.files);
+      if (e.target.files && e.target.files.length > 0) {
+        window.handlePmgOneShotBpmnFiles(e.target.files);
+      }
+      e.target.value = '';
     });
   }
 
@@ -7932,6 +9643,110 @@ window.openPmgIoJsonModal = function(actKey, kind) {
       </div>
     </div>
   `;
+};
+
+window.closePmgApplicableCaseModal = function() {
+  const container = document.getElementById('pmgApplicableCaseModalContainer');
+  if (container) container.remove();
+  if (window._pmgApplicableCaseEscHandler) {
+    document.removeEventListener('keydown', window._pmgApplicableCaseEscHandler);
+    window._pmgApplicableCaseEscHandler = null;
+  }
+};
+
+window.copyPmgApplicableCaseText = function(btn) {
+  const el = document.getElementById('pmgApplicableCaseModalText');
+  if (!el) return;
+  const text = el.textContent || '';
+  const markCopied = () => {
+    if (!btn) return;
+    const prev = btn.textContent;
+    btn.classList.add('is-copied');
+    btn.textContent = '✅ Copié !';
+    setTimeout(() => {
+      btn.classList.remove('is-copied');
+      btn.textContent = prev;
+    }, 1500);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(markCopied).catch(() => {});
+  }
+};
+
+window.openPmgApplicableCaseModal = function(actKey) {
+  window.closePmgApplicableCaseModal();
+  const lists = [window.pmgTempSubprocesses, window.pmgActivities].filter(Array.isArray);
+  let act = null;
+  for (let i = 0; i < lists.length && !act; i++) {
+    act = lists[i].find(a => a && (a.uniqueId === actKey || a.id === actKey));
+  }
+  if (!act) return;
+
+  const actName = act.name || act.id || 'Sans nom';
+  const actType = act.typeLabel || act.type || 'Activité';
+  const parentName = act.rootParentName || '';
+  const gwConds = Array.isArray(act.gatewayConditions) ? act.gatewayConditions : [];
+  const caseText = (act.applicableCase || (typeof window.buildPmgApplicableCaseLabel === 'function' ? window.buildPmgApplicableCaseLabel(gwConds, act.precedingActivityNames || act.precedingActivityName) : '') || '').trim();
+
+  const chainedHtml = gwConds.length > 0
+    ? `<div style="margin-top:14px;">
+        <div style="font-size:12px; font-weight:700; color:var(--text-primary); margin-bottom:8px;">
+          🔀 Détail des conditions enchaînées (${gwConds.length})
+        </div>
+        <div style="display:flex; flex-direction:column; gap:8px;">
+          ${gwConds.map((c, idx) => {
+            const label = typeof c === 'string'
+              ? c
+              : [c.gatewayName ? `[${c.gatewayName}]` : '', c.branchLabel || c.condition || c.label || ''].filter(Boolean).join(' = ');
+            return `<div style="display:flex; align-items:flex-start; gap:8px; padding:8px 10px; border-radius:8px; border:1px solid var(--border-color, #e2e8f0); background:var(--bg-hover, #f8fafc); font-size:12px; line-height:1.45;">
+              <span style="flex-shrink:0; font-weight:700; font-size:11px; padding:1px 7px; border-radius:999px; background:rgba(99, 102, 241, 0.14); color:#4f46e5;">#${idx + 1}</span>
+              <span style="color:var(--text-primary); word-break:break-word;">${escHtml(label || JSON.stringify(c))}</span>
+            </div>`;
+          }).join('')}
+        </div>
+      </div>`
+    : '';
+
+  const container = document.createElement('div');
+  container.id = 'pmgApplicableCaseModalContainer';
+  container.innerHTML = `
+    <div style="position:fixed; inset:0; background:rgba(15, 23, 42, 0.55); z-index:9999; display:flex; align-items:center; justify-content:center; padding:20px; backdrop-filter:blur(2px);" onclick="if(event.target===this) closePmgApplicableCaseModal();">
+      <div style="background:var(--bg-card, #ffffff); border:1px solid var(--border-color, #e2e8f0); border-radius:12px; max-width:640px; width:100%; max-height:85vh; display:flex; flex-direction:column; box-shadow:0 20px 50px rgba(0,0,0,0.28); overflow:hidden;">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; padding:16px 20px; border-bottom:1px solid var(--border-color, #e2e8f0);">
+          <div>
+            <div style="display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; color:#6366f1; background:rgba(99, 102, 241, 0.12); margin-bottom:6px; text-transform:uppercase;">
+              🔀 Applicable dans quel cas ? (Condition)
+            </div>
+            <div style="font-size:14px; font-weight:700; color:var(--text-primary, #0f172a); line-height:1.4;">
+              ${escHtml(actName)} <span style="font-weight:500; font-size:12px; color:var(--text-secondary);">(${escHtml(actType)})</span>
+            </div>
+            ${parentName ? `<div style="font-size:11.5px; color:var(--text-tertiary); margin-top:3px;">🏛️ Projet : <strong>${escHtml(parentName)}</strong></div>` : ''}
+          </div>
+          <button type="button" class="btn-ghost" onclick="closePmgApplicableCaseModal()" style="padding:4px 9px; font-size:14px; line-height:1;" aria-label="Fermer">✕</button>
+        </div>
+
+        <div style="padding:16px 20px; overflow-y:auto; flex:1;">
+          ${caseText
+            ? `<div id="pmgApplicableCaseModalText" style="padding:14px 16px; border-radius:8px; background:var(--bg-hover, #f8fafc); border:1px solid var(--border-color, #e2e8f0); color:var(--text-primary, #0f172a); font-size:13px; line-height:1.6; white-space:pre-wrap; word-break:break-word;">${escHtml(caseText)}</div>`
+            : `<div id="pmgApplicableCaseModalText" style="padding:14px 16px; border-radius:8px; background:var(--bg-hover, #f8fafc); border:1px dashed var(--border-color, #e2e8f0); color:var(--text-tertiary); font-size:12.5px; font-style:italic;">Aucune condition particulière (applicable dans tous les cas).</div>`}
+          ${chainedHtml}
+        </div>
+
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:12px 20px; border-top:1px solid var(--border-color, #e2e8f0); background:var(--bg-hover, #f8fafc);">
+          <span style="font-size:11.5px; color:var(--text-tertiary);">${gwConds.length > 0 ? `${gwConds.length} condition${gwConds.length > 1 ? 's' : ''} enchaînée${gwConds.length > 1 ? 's' : ''}` : 'Condition libre / par défaut'}</span>
+          <div style="display:flex; gap:10px; align-items:center;">
+            ${caseText ? `<button type="button" class="btn-ghost pmg-io-copy-btn" onclick="copyPmgApplicableCaseText(this)">📋 Copier</button>` : ''}
+            <button type="button" class="btn-primary" onclick="closePmgApplicableCaseModal()">Fermer</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(container);
+  window._pmgApplicableCaseEscHandler = (e) => {
+    if (e.key === 'Escape') window.closePmgApplicableCaseModal();
+  };
+  document.addEventListener('keydown', window._pmgApplicableCaseEscHandler);
 };
 
 // Perform PMG Analysis & Load inputs from storage
@@ -10503,83 +12318,612 @@ window.switchPmgSubView = function(viewKey) {
   }
 };
 
-window.autoFillPmgMissingDoc = function() {
-  const activities = window.pmgActivities.length > 0 ? window.pmgActivities : (window.pmgTempSubprocesses || []);
-  if (activities.length === 0) {
+window.pmgSmartDocSelectedProjects = null; // null = tous les projets, sinon Set<rootProcId>
+
+window._isPmgActivityInSmartDocScope = function(act) {
+  if (!window.pmgSmartDocSelectedProjects || window.pmgSmartDocSelectedProjects.size === 0) return true;
+  return Boolean(act && act.rootParentId && window.pmgSmartDocSelectedProjects.has(act.rootParentId));
+};
+
+window.pmgSmartDocPreviewFilter = 'all';
+
+window.analyzePmgActivityDiagnostics = function(act) {
+  const result = {
+    isCall: false,
+    isUser: false,
+    isAuto: false,
+    isOrphan: false,
+    isShared: false,
+    entity: '',
+    group: '',
+    inputsCount: 0,
+    outputsCount: 0,
+    gwCount: 0,
+    hasEntity: false,
+    hasGroup: false,
+    hasInputs: false,
+    hasOutputs: false,
+    hasNoIo: false,
+    hasPartialIo: false,
+    hasNoName: false,
+    hasUnresolvedCall: false,
+    issues: [],
+    tags: []
+  };
+  if (!act) return result;
+
+  const typeRaw = String(act.type || act.typeLabel || '').toLowerCase();
+  result.isCall = typeRaw.includes('call') || typeRaw.includes('sous-processus') || typeRaw.includes('subprocess');
+  result.isUser = typeRaw.includes('user') || typeRaw.includes('manual');
+  result.isAuto = !result.isCall && !result.isUser;
+  result.isShared = Boolean(act.isSharedSubprocess);
+
+  const batch = window.pmgBatchResult || {};
+  const roots = (batch.rootProcesses && batch.rootProcesses.length)
+    ? batch.rootProcesses
+    : (batch.rootProcess ? [batch.rootProcess] : []);
+  const rootIds = new Set(roots.map(r => r && r.id).filter(Boolean));
+  result.isOrphan = Boolean(act.isOrphanProcess) || (rootIds.size > 0 && (!act.rootParentId || !rootIds.has(act.rootParentId)));
+
+  const rawEntity = String(act.entity || '').trim();
+  result.entity = (rawEntity && rawEntity.toLowerCase() !== 'non défini' && rawEntity !== '-' && rawEntity !== '—') ? rawEntity : '';
+  result.hasEntity = Boolean(result.entity);
+
+  const rawGroup = (typeof window.cleanPmgUserGroupName === 'function')
+    ? window.cleanPmgUserGroupName(act.userGroup)
+    : String(act.userGroup || '').trim();
+  result.group = (rawGroup && rawGroup.toLowerCase() !== 'non défini' && rawGroup !== '-' && rawGroup !== '—') ? rawGroup : '';
+  result.hasGroup = Boolean(result.group);
+
+  const cleanList = (arr) => (Array.isArray(arr) ? arr : [])
+    .map(v => String(v || '').replace(/\s*\([^)]*\)\s*/g, '').trim())
+    .filter(Boolean);
+  const inList = cleanList(act.inputs);
+  const outList = cleanList(act.outputs);
+  result.inputsCount = inList.length;
+  result.outputsCount = outList.length;
+  result.hasInputs = inList.length > 0;
+  result.hasOutputs = outList.length > 0;
+  result.hasNoIo = !result.hasInputs && !result.hasOutputs;
+  result.hasPartialIo = (result.hasInputs && !result.hasOutputs) || (!result.hasInputs && result.hasOutputs);
+
+  result.gwCount = Array.isArray(act.gatewayConditions) ? act.gatewayConditions.length : 0;
+
+  const actName = String(act.name || '').trim();
+  result.hasNoName = !actName || actName === String(act.id || '').trim() || /^Activity_[a-z0-9]+$/i.test(actName);
+  result.hasUnresolvedCall = result.isCall && !String(act.calledElement || '').trim();
+
+  if (result.isOrphan) {
+    result.issues.push('processus orphelin (non relié à un parent)');
+    result.tags.push({ key: 'orphan', label: '📎 Orphelin', tone: 'warn' });
+  }
+  if (!result.hasEntity) {
+    result.issues.push('entité responsable non définie');
+    result.tags.push({ key: 'no_entity', label: '🏢 Sans entité', tone: 'danger' });
+  }
+  if (result.isUser && !result.hasGroup) {
+    result.issues.push('groupe utilisateur (candidateGroups) manquant');
+    result.tags.push({ key: 'no_group', label: '👥 Sans groupe', tone: 'warn' });
+  }
+  if (result.hasUnresolvedCall) {
+    result.issues.push('sous-processus appelé (calledElement) non renseigné');
+    result.tags.push({ key: 'anomaly', label: '⚠️ Cible Call manquante', tone: 'danger' });
+  }
+  if (result.hasNoName) {
+    result.issues.push('libellé métier manquant (ID technique)');
+    result.tags.push({ key: 'anomaly', label: '⚠️ Sans nom métier', tone: 'warn' });
+  }
+  if (result.hasNoIo) {
+    result.issues.push(result.isUser ? 'aucune variable I/O déclarée' : 'aucune variable d\'entrée/sortie déclarée');
+    result.tags.push({ key: 'no_io', label: '📥 Sans I/O', tone: 'info' });
+  }
+  if (result.gwCount >= 2) {
+    result.tags.push({ key: 'chained', label: `🔀 ${result.gwCount} cond. enchaînées`, tone: 'purple' });
+  }
+  if (result.isShared) {
+    result.tags.push({ key: 'shared', label: '🔗 Partagé', tone: 'blue' });
+  }
+
+  return result;
+};
+
+window.buildPmgSmartCommentForActivity = function(act) {
+  if (!act) return '';
+  const diag = window.analyzePmgActivityDiagnostics(act);
+  const typeLabel = act.typeLabel || act.type || 'Activité';
+
+  const fmtVars = (arr) => {
+    const list = (Array.isArray(arr) ? arr : [])
+      .map(v => String(v || '').replace(/\s*\([^)]*\)\s*/g, '').trim())
+      .filter(Boolean);
+    if (!list.length) return '';
+    if (list.length <= 4) return list.join(', ');
+    return `${list.slice(0, 4).join(', ')} (+${list.length - 4})`;
+  };
+  const inStr = fmtVars(act.inputs);
+  const outStr = fmtVars(act.outputs);
+  const parts = [];
+
+  if (diag.isCall) {
+    const target = act.calledElement ? ` « ${act.calledElement} »` : '';
+    const sharedTag = diag.isShared ? ' (sous-processus partagé)' : '';
+    const ownerTag = diag.hasEntity ? ` piloté par ${diag.entity}` : '';
+    parts.push(`Appel du sous-processus${target}${sharedTag}${ownerTag}`);
+  } else if (diag.isUser) {
+    const who = diag.hasEntity ? ` par ${diag.entity}` : '';
+    const grpTag = diag.hasGroup ? ` (groupe : ${diag.group})` : '';
+    parts.push(`Tâche manuelle réalisée${who}${grpTag}`);
+  } else {
+    const who = diag.hasEntity ? ` — rattaché à ${diag.entity}` : '';
+    parts.push(`Traitement automatique (${typeLabel})${who}`);
+  }
+
+  if (inStr && outStr) {
+    parts.push(`Données : Entrées [${inStr}] → Sorties [${outStr}]`);
+  } else if (inStr) {
+    parts.push(`Entrées : ${inStr} (aucune sortie déclarée)`);
+  } else if (outStr) {
+    parts.push(`Sorties : ${outStr} (aucune entrée déclarée)`);
+  }
+
+  if (diag.gwCount >= 2) {
+    parts.push(`Soumis à ${diag.gwCount} conditions enchaînées`);
+  } else if (act.applicableCase && String(act.applicableCase).trim()) {
+    const cond = String(act.applicableCase).trim().replace(/\s+/g, ' ');
+    parts.push(`Condition : ${cond.length > 95 ? cond.slice(0, 92) + '…' : cond}`);
+  }
+
+  if (diag.issues.length > 0) {
+    parts.push(`À vérifier : ${diag.issues.join(' ; ')}`);
+  }
+
+  return parts.join('. ') + '.';
+};
+
+window.resolvePmgCustomDocTemplate = function(template, act) {
+  const raw = String(template || '').trim();
+  if (!raw) return '';
+  if (!raw.includes('{')) return raw;
+  const diag = window.analyzePmgActivityDiagnostics(act);
+  const diagText = diag.issues.length > 0 ? `À vérifier : ${diag.issues.join(' ; ')}` : 'Aucune anomalie détectée';
+  return raw
+    .replace(/\{nom\}/gi, act.name || act.id || '')
+    .replace(/\{projet\}/gi, act.rootParentName || (diag.isOrphan ? 'Orphelin' : 'Processus'))
+    .replace(/\{acteur\}/gi, diag.entity || 'Non défini')
+    .replace(/\{groupe\}/gi, diag.group || 'Aucun groupe')
+    .replace(/\{diagnostic\}/gi, diagText);
+};
+
+window.insertPmgSmartDocToken = function(token) {
+  const input = document.getElementById('pmgSmartDocCustomInput');
+  if (!input) return;
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  const before = input.value.slice(0, start);
+  const after = input.value.slice(end);
+  const sep = (before && !/\s$/.test(before)) ? ' ' : '';
+  input.value = before + sep + token + after;
+  input.focus();
+  const nextPos = (before + sep + token).length;
+  input.setSelectionRange(nextPos, nextPos);
+  window.updatePmgSmartDocPreview();
+};
+
+window.setPmgSmartDocPreviewFilter = function(filterKey) {
+  window.pmgSmartDocPreviewFilter = filterKey || 'all';
+  window.updatePmgSmartDocPreview();
+};
+
+window.closePmgSmartDocModal = function() {
+  const existing = document.getElementById('pmgSmartDocModalContainer');
+  if (existing) existing.remove();
+  if (window._pmgSmartDocEscHandler) {
+    document.removeEventListener('keydown', window._pmgSmartDocEscHandler);
+    window._pmgSmartDocEscHandler = null;
+  }
+};
+
+window.togglePmgSmartDocProject = function(projId) {
+  const batch = window.pmgBatchResult || {};
+  const roots = (batch.rootProcesses && batch.rootProcesses.length)
+    ? batch.rootProcesses
+    : (batch.rootProcess ? [batch.rootProcess] : []);
+
+  if (!projId || projId === 'all') {
+    window.pmgSmartDocSelectedProjects = null;
+  } else {
+    if (!window.pmgSmartDocSelectedProjects) {
+      window.pmgSmartDocSelectedProjects = new Set([projId]);
+    } else {
+      if (window.pmgSmartDocSelectedProjects.has(projId)) {
+        window.pmgSmartDocSelectedProjects.delete(projId);
+      } else {
+        window.pmgSmartDocSelectedProjects.add(projId);
+      }
+      if (window.pmgSmartDocSelectedProjects.size === 0 || (roots.length > 0 && window.pmgSmartDocSelectedProjects.size >= roots.length)) {
+        window.pmgSmartDocSelectedProjects = null;
+      }
+    }
+  }
+  const prevMode = document.querySelector('input[name="pmgSmartDocMode"]:checked')?.value || 'empty_only';
+  const prevCustom = document.getElementById('pmgSmartDocCustomInput')?.value || '';
+  window.renderPmgSmartDocModal({ preserveMode: prevMode, preserveCustom: prevCustom });
+};
+
+window.getPmgSmartDocTargets = function() {
+  const allActivities = window.pmgTempSubprocesses || window.pmgActivities || [];
+  const scoped = allActivities.filter(a => window._isPmgActivityInSmartDocScope(a));
+  const mode = document.querySelector('input[name="pmgSmartDocMode"]:checked')?.value || 'empty_only';
+  const customText = (document.getElementById('pmgSmartDocCustomInput')?.value || '').trim();
+
+  let targets = scoped;
+  if (mode === 'empty_only') {
+    targets = scoped.filter(a => !a.comment || !String(a.comment).trim());
+  }
+  return { scoped, targets, mode, customText };
+};
+
+window.updatePmgSmartDocPreview = function(resetFilter = false) {
+  if (resetFilter) window.pmgSmartDocPreviewFilter = 'all';
+  const { scoped, targets, mode, customText } = window.getPmgSmartDocTargets();
+  const customWrap = document.getElementById('pmgSmartDocCustomWrap');
+  if (customWrap) customWrap.style.display = mode === 'custom' ? 'block' : 'none';
+
+  const impactEl = document.getElementById('pmgSmartDocImpactCount');
+  if (impactEl) {
+    impactEl.innerHTML = `📊 Impact : <strong>${targets.length}</strong> activité(s) seront documentée(s)`;
+  }
+
+  const headerEl = document.getElementById('pmgSmartDocPreviewHeader');
+  const toolbarEl = document.getElementById('pmgSmartDocDiagToolbar');
+  const previewEl = document.getElementById('pmgSmartDocPreviewList');
+  if (!previewEl) return;
+
+  // Analyse diagnostique sur les activités ciblées
+  const analyzed = targets.map(act => ({
+    act,
+    diag: window.analyzePmgActivityDiagnostics(act),
+    existing: String(act.comment || '').trim()
+  }));
+
+  const stats = {
+    total: analyzed.length,
+    withIssues: analyzed.filter(x => x.diag.issues.length > 0).length,
+    noEntity: analyzed.filter(x => !x.diag.hasEntity).length,
+    noGroup: analyzed.filter(x => x.diag.isUser && !x.diag.hasGroup).length,
+    noIo: analyzed.filter(x => x.diag.hasNoIo).length,
+    orphan: analyzed.filter(x => x.diag.isOrphan).length,
+    chained: analyzed.filter(x => x.diag.gwCount >= 2).length,
+    existing: analyzed.filter(x => x.existing.length > 0).length
+  };
+
+  if (headerEl) {
+    if (mode === 'empty_only') {
+      const preserved = scoped.length - targets.length;
+      headerEl.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span>✨ <strong>Aperçu — Complétion des commentaires vides</strong></span>
+          <span style="font-size:11px; font-weight:600; color:#0369a1; background:#e0f2fe; padding:2px 8px; border-radius:999px;">
+            ${targets.length} vide(s) à compléter${preserved > 0 ? ` • ${preserved} existant(s) préservé(s)` : ''}
+          </span>
+        </div>`;
+    } else if (mode === 'all') {
+      headerEl.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span>🔄 <strong>Aperçu — Régénération complète (Avant / Après)</strong></span>
+          <span style="font-size:11px; font-weight:600; color:${stats.existing > 0 ? '#b45309' : '#0369a1'}; background:${stats.existing > 0 ? '#fef3c7' : '#e0f2fe'}; padding:2px 8px; border-radius:999px;">
+            ${stats.existing > 0 ? `⚠️ ${stats.existing} commentaire(s) existant(s) remplacé(s)` : `${targets.length} activité(s) analysée(s)`}
+          </span>
+        </div>`;
+    } else {
+      headerEl.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span>✍️ <strong>Aperçu — Commentaire personnalisé appliqué</strong></span>
+          <span style="font-size:11px; font-weight:600; color:#6d28d9; background:#ede9fe; padding:2px 8px; border-radius:999px;">
+            Variables dynamiques supportées : {nom}, {projet}, {acteur}, {groupe}, {diagnostic}
+          </span>
+        </div>`;
+    }
+  }
+
+  if (toolbarEl) {
+    if (mode === 'custom') {
+      toolbarEl.innerHTML = `
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <span style="font-size:11px; font-weight:600; color:var(--text-secondary);">Insérer une variable :</span>
+          ${['{nom}', '{projet}', '{acteur}', '{groupe}', '{diagnostic}'].map(tok => `
+            <button type="button" class="pmg-filter-chip" style="padding:2px 8px; font-size:11px;" onclick="insertPmgSmartDocToken('${tok}')">+ ${tok}</button>
+          `).join('')}
+        </div>`;
+    } else {
+      const activeF = window.pmgSmartDocPreviewFilter || 'all';
+      const mkChip = (key, label, count) => {
+        if (key !== 'all' && count === 0) return '';
+        const isAct = activeF === key;
+        return `<button type="button" class="pmg-filter-chip ${isAct ? 'active' : ''}" style="padding:2px 8px; font-size:11px;" onclick="setPmgSmartDocPreviewFilter('${key}')">${label} (${count})</button>`;
+      };
+      const chips = [
+        mkChip('all', 'Tous', stats.total),
+        mode === 'all' ? mkChip('existing', '📝 Déjà commentées', stats.existing) : '',
+        mkChip('issues', '⚠️ Avec anomalies', stats.withIssues),
+        mkChip('no_entity', '🏢 Sans entité', stats.noEntity),
+        mkChip('no_group', '👥 Sans groupe', stats.noGroup),
+        mkChip('no_io', '📥 Sans I/O', stats.noIo),
+        mkChip('orphan', '📎 Orphelins', stats.orphan),
+        mkChip('chained', '🔀 Cond. enchaînées', stats.chained)
+      ].filter(Boolean).join('');
+      toolbarEl.innerHTML = `<div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">${chips}</div>`;
+    }
+  }
+
+  if (targets.length === 0) {
+    previewEl.innerHTML = '<span style="color:var(--text-tertiary); font-style:italic;">Aucune activité à modifier selon ce critère.</span>';
+    return;
+  }
+
+  const activeF = mode === 'custom' ? 'all' : (window.pmgSmartDocPreviewFilter || 'all');
+  const filtered = analyzed.filter(x => {
+    if (activeF === 'issues') return x.diag.issues.length > 0;
+    if (activeF === 'no_entity') return !x.diag.hasEntity;
+    if (activeF === 'no_group') return x.diag.isUser && !x.diag.hasGroup;
+    if (activeF === 'no_io') return x.diag.hasNoIo;
+    if (activeF === 'orphan') return x.diag.isOrphan;
+    if (activeF === 'chained') return x.diag.gwCount >= 2;
+    if (activeF === 'existing') return x.existing.length > 0;
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    previewEl.innerHTML = '<span style="color:var(--text-tertiary); font-style:italic;">Aucune activité ne correspond à ce filtre diagnostique.</span>';
+    return;
+  }
+
+  const toneStyle = (tone) => {
+    if (tone === 'danger') return 'background:#fee2e2; color:#b91c1c; border:1px solid #fecaca;';
+    if (tone === 'warn') return 'background:#fef3c7; color:#b45309; border:1px solid #fde68a;';
+    if (tone === 'purple') return 'background:#ede9fe; color:#6d28d9; border:1px solid #ddd6fe;';
+    if (tone === 'blue') return 'background:#e0f2fe; color:#0369a1; border:1px solid #bae6fd;';
+    return 'background:#f1f5f9; color:#475569; border:1px solid #e2e8f0;';
+  };
+
+  const sample = filtered.slice(0, 10).map(({ act, diag, existing }) => {
+    const gen = mode === 'custom'
+      ? (customText ? window.resolvePmgCustomDocTemplate(customText, act) : '(saisissez un commentaire personnalisé ci-dessus)')
+      : window.buildPmgSmartCommentForActivity(act);
+
+    const badgesHtml = diag.tags.map(t =>
+      `<span style="display:inline-block; font-size:10px; font-weight:600; padding:1px 6px; border-radius:999px; ${toneStyle(t.tone)}">${escHtml(t.label)}</span>`
+    ).join(' ');
+
+    const diffHtml = (mode === 'all' && existing)
+      ? `<div style="font-size:11px; color:#64748b; background:#f8fafc; border-left:2px solid #cbd5e1; padding:3px 7px; margin-top:4px; border-radius:4px;">
+           <span style="font-weight:700; color:#94a3b8;">Avant :</span> <span style="text-decoration:line-through;">${escHtml(existing)}</span>
+         </div>
+         <div style="font-size:11.5px; color:#0369a1; background:#f0f9ff; border-left:2px solid #0284c7; padding:3px 7px; margin-top:3px; border-radius:4px;">
+           <span style="font-weight:700; color:#0284c7;">Après :</span> ${escHtml(gen)}
+         </div>`
+      : `<div style="font-size:11.5px; color:${mode === 'custom' && !customText ? 'var(--text-tertiary)' : '#0369a1'}; margin-top:3px; line-height:1.4;">${escHtml(gen)}</div>`;
+
+    return `<div style="margin-bottom:8px; padding-bottom:8px; border-bottom:1px dashed var(--border-color);">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+        <div style="font-weight:700; color:var(--text-primary); font-size:11.5px;">
+          • ${escHtml(act.name || act.id)}
+          <span style="font-weight:500; color:var(--text-tertiary);">(${escHtml(act.rootParentName || (diag.isOrphan ? 'Orphelin' : 'Processus'))})</span>
+        </div>
+        ${badgesHtml ? `<div style="display:flex; gap:4px; flex-wrap:wrap;">${badgesHtml}</div>` : ''}
+      </div>
+      ${diffHtml}
+    </div>`;
+  }).join('');
+
+  const more = filtered.length > 10
+    ? `<div style="font-size:11.5px; font-weight:600; color:var(--brand-primary); margin-top:4px;">… et ${filtered.length - 10} autre(s) activité(s) dans cette sélection</div>`
+    : '';
+  previewEl.innerHTML = sample + more;
+};
+
+window.applyPmgSmartDoc = function() {
+  const { targets, mode, customText } = window.getPmgSmartDocTargets();
+  if (targets.length === 0) {
+    alert("Aucune activité à documenter sur le périmètre sélectionné.");
+    return;
+  }
+  if (mode === 'custom' && !customText) {
+    alert("Veuillez saisir un commentaire personnalisé à appliquer.");
+    return;
+  }
+
+  const targetKeys = new Set(targets.map(a => a.uniqueId || a.id));
+  const lists = [window.pmgTempSubprocesses, window.pmgActivities].filter(Array.isArray);
+  const generatedByKey = new Map();
+  targets.forEach(a => {
+    const key = a.uniqueId || a.id;
+    generatedByKey.set(
+      key,
+      mode === 'custom'
+        ? window.resolvePmgCustomDocTemplate(customText, a)
+        : window.buildPmgSmartCommentForActivity(a)
+    );
+  });
+
+  lists.forEach(list => {
+    list.forEach(act => {
+      if (!act) return;
+      const key = act.uniqueId || act.id;
+      if (!targetKeys.has(key)) return;
+      act.comment = generatedByKey.get(key) || '';
+    });
+  });
+
+  window.closePmgSmartDocModal();
+  if (window.renderPmgStep4ManualTable) window.renderPmgStep4ManualTable();
+  if (window.renderPmgStep5Kpis) window.renderPmgStep5Kpis();
+  if (window.renderPmgMatrix) window.renderPmgMatrix();
+  if (window.savePmgStateToLocalStorage) window.savePmgStateToLocalStorage();
+};
+
+window.clearPmgSmartDocInScope = function() {
+  const { scoped } = window.getPmgSmartDocTargets();
+  const keys = new Set(scoped.map(a => a.uniqueId || a.id));
+  const lists = [window.pmgTempSubprocesses, window.pmgActivities].filter(Array.isArray);
+  lists.forEach(list => {
+    list.forEach(act => {
+      if (!act) return;
+      if (keys.has(act.uniqueId || act.id)) act.comment = '';
+    });
+  });
+  window.closePmgSmartDocModal();
+  if (window.renderPmgStep4ManualTable) window.renderPmgStep4ManualTable();
+  if (window.renderPmgStep5Kpis) window.renderPmgStep5Kpis();
+  if (window.renderPmgMatrix) window.renderPmgMatrix();
+  if (window.savePmgStateToLocalStorage) window.savePmgStateToLocalStorage();
+};
+
+window.renderPmgSmartDocModal = function(options = {}) {
+  window.closePmgSmartDocModal();
+  const allActivities = window.pmgTempSubprocesses || window.pmgActivities || [];
+  if (allActivities.length === 0) {
     alert("Aucune activité chargée. Veuillez importer un ou plusieurs fichiers BPMN.");
     return;
   }
 
-  let enrichedCount = 0;
+  const batch = window.pmgBatchResult || {};
+  const roots = (batch.rootProcesses && batch.rootProcesses.length)
+    ? batch.rootProcesses
+    : (batch.rootProcess ? [batch.rootProcess] : []);
 
-  activities.forEach(act => {
-    const nameLower = (act.name || '').toLowerCase();
-    const isSub = (act.type || '').toLowerCase().includes('sous-processus') || (act.type || '').toLowerCase().includes('call');
-    const isUser = (act.type || '').toLowerCase().includes('user');
+  if (window.pmgSmartDocSelectedProjects && roots.length > 0) {
+    const validIds = new Set(roots.map(r => r && r.id).filter(Boolean));
+    Array.from(window.pmgSmartDocSelectedProjects).forEach(id => {
+      if (!validIds.has(id)) window.pmgSmartDocSelectedProjects.delete(id);
+    });
+    if (window.pmgSmartDocSelectedProjects.size === 0) window.pmgSmartDocSelectedProjects = null;
+  }
 
-    // 1. Suggest Applicability Condition ("Applicable dans quel cas ?")
-    if (!act.applicableCase || act.applicableCase.trim() === '') {
-      if (nameLower.includes('verif') || nameLower.includes('vérif') || nameLower.includes('qualif') || nameLower.includes('valid')) {
-        act.applicableCase = "Cas nominal : si le dossier ou les données requises sont initialisées";
-      } else if (nameLower.includes('fraud') || nameLower.includes('alert') || nameLower.includes('rejet') || nameLower.includes('suspect') || nameLower.includes('litige')) {
-        act.applicableCase = "Cas d'exception : uniquement si score de risque élevé ou alerte anomalie";
-      } else if (nameLower.includes('paiement') || nameLower.includes('factur') || nameLower.includes('debit') || nameLower.includes('débit') || nameLower.includes('encaisse')) {
-        act.applicableCase = "Si commande approuvée et modalité de règlement sélectionnée";
-      } else if (nameLower.includes('notif') || nameLower.includes('mail') || nameLower.includes('sms') || nameLower.includes('courrier') || nameLower.includes('relanc')) {
-        act.applicableCase = "Systématique : à chaque jalon clé ou notification de l'usager";
-      } else if (nameLower.includes('calcul') || nameLower.includes('scor') || nameLower.includes('tarifi')) {
-        act.applicableCase = "Automatique dès réception du flux entrant complet";
-      } else if (nameLower.includes('clotur') || nameLower.includes('clôtur') || nameLower.includes('archiv') || nameLower.includes('final')) {
-        act.applicableCase = "Cas nominal : dès validation complète de toutes les étapes préalables";
-      } else if (isSub) {
-        act.applicableCase = "Appel du sous-processus métier dédié";
-      } else {
-        act.applicableCase = "Exécution standard du flux nominal";
-      }
-      enrichedCount++;
-    }
+  const scoped = allActivities.filter(a => window._isPmgActivityInSmartDocScope(a));
+  const emptyCount = scoped.filter(a => !a.comment || !String(a.comment).trim()).length;
+  const filledCount = scoped.length - emptyCount;
+  const isAllSelected = !window.pmgSmartDocSelectedProjects;
+  const activeMode = options.preserveMode || 'empty_only';
+  const activeCustom = options.preserveCustom || '';
 
-    // 2. Suggest Professional Business Comment
-    if (!act.comment || act.comment.trim() === '') {
-      const entityName = act.entity && act.entity !== 'Non défini' ? act.entity : 'Acteur Métier';
-      const grp = act.userGroup ? ` (${act.userGroup})` : '';
-      const inCount = (act.inputs || []).length;
-      const outCount = (act.outputs || []).length;
-      
-      act.comment = `Tâche opérée par ${entityName}${grp}. Traite ${inCount} entrée(s) et produit ${outCount} variable(s) pour la continuité du flux.`;
-      enrichedCount++;
-    }
+  const projChipsHtml = roots.map((r, idx) => {
+    const cnt = allActivities.filter(a => a && a.rootParentId === r.id).length;
+    const isAct = !isAllSelected && window.pmgSmartDocSelectedProjects.has(r.id);
+    return `<button type="button" class="pmg-filter-chip ${isAct ? 'active' : ''}" onclick="togglePmgSmartDocProject('${escAttr(r.id)}')">
+      ${isAct ? '✓ ' : ''}🏛️ P${idx + 1} : ${escHtml(r.name || r.id)} (${cnt})
+    </button>`;
+  }).join('');
 
-    // 3. Auto-fix missing candidate group on user tasks
-    if (isUser && (!act.userGroup || act.userGroup.trim() === '')) {
-      const entClean = (act.entity && act.entity !== 'Non défini' ? act.entity : 'Operateurs')
-        .replace(/[^a-zA-Z0-9]/g, '_')
-        .replace(/_+/g, '_')
-        .replace(/^_|_$/g, '');
-      act.userGroup = `Gestionnaires_${entClean || 'Metier'}`;
-      act.userGroupWarning = false;
-      enrichedCount++;
-    }
+  const host = document.createElement('div');
+  host.id = 'pmgSmartDocModalContainer';
+  host.className = 'pmg-shared-guide-backdrop';
+  host.onclick = (e) => {
+    if (e.target === host) window.closePmgSmartDocModal();
+  };
 
-    // 4. Auto-assign realization mode if missing
-    if (!act.realizationMode || act.realizationMode.trim() === '') {
-      if (isSub) act.realizationMode = 'Call Activity';
-      else if (isUser) act.realizationMode = 'Manuelle';
-      else act.realizationMode = 'Automatique';
-      enrichedCount++;
-    }
-  });
+  host.innerHTML = `
+    <div class="pmg-shared-guide-dialog" role="dialog" aria-modal="true" aria-labelledby="pmgSmartDocTitle">
+      <div class="pmg-shared-guide-header">
+        <div>
+          <div id="pmgSmartDocTitle" style="font-size:15px; font-weight:800; color:var(--text-primary);">
+            📝 Documentation intelligente (basée sur l'analyse BPMN)
+          </div>
+          <div style="font-size:12px; color:var(--text-secondary); margin-top:3px;">
+            Générez automatiquement des commentaires métier à partir des types BPMN, acteurs, groupes, variables I/O et conditions extraites.
+          </div>
+        </div>
+        <button type="button" class="btn-ghost" style="padding:4px 9px; font-size:14px; line-height:1;" onclick="closePmgSmartDocModal()" aria-label="Fermer">✕</button>
+      </div>
 
-  // Re-sync with DOM inputs if visible
-  if (window.renderPmgStep2ManualTable) window.renderPmgStep2ManualTable();
-  if (window.renderPmgStep3ManualTable) window.renderPmgStep3ManualTable();
-  if (window.renderPmgStep4ManualTable) window.renderPmgStep4ManualTable();
-  if (window.renderPmgMatrix) window.renderPmgMatrix();
-  if (window.renderAllPmgStepKpis) window.renderAllPmgStepKpis();
-  window.savePmgStateToLocalStorage();
+      <div class="pmg-shared-guide-body">
+        ${roots.length > 0 ? `
+          <div class="pmg-ugmap-scope-bar" style="margin-bottom:0;">
+            <div class="pmg-ugmap-scope-title">
+              <span>1. Choisissez le périmètre (Projets) :</span>
+              <span style="font-size:11px; font-weight:600; color:var(--brand-primary);">${isAllSelected ? `Tous les projets (${roots.length})` : `${window.pmgSmartDocSelectedProjects.size} projet(s) sélectionné(s)`}</span>
+            </div>
+            <div class="pmg-ugmap-scope-chips">
+              <button type="button" class="pmg-filter-chip ${isAllSelected ? 'active' : ''}" onclick="togglePmgSmartDocProject('all')">
+                🌐 Tous les projets (${allActivities.length})
+              </button>
+              ${projChipsHtml}
+            </div>
+          </div>
+        ` : ''}
 
-  // Visual Alert / Feedback
-  alert(`✨ Assistant IA PMG : ${enrichedCount} champ(s) documenté(s) ou harmonisé(s) automatiquement avec succès !`);
+        <div style="background:var(--bg-hover); border:1px solid var(--border-color); border-radius:10px; padding:14px;">
+          <div style="font-size:12.5px; font-weight:700; color:var(--text-primary); margin-bottom:10px;">
+            2. Stratégie de génération des commentaires :
+          </div>
+          <div style="display:flex; flex-direction:column; gap:10px; font-size:12.5px;">
+            <label style="display:flex; align-items:flex-start; gap:8px; cursor:pointer;">
+              <input type="radio" name="pmgSmartDocMode" value="empty_only" ${activeMode === 'empty_only' ? 'checked' : ''} onchange="updatePmgSmartDocPreview(true)" style="margin-top:3px;">
+              <div>
+                <strong>✨ Compléter uniquement les commentaires vides (${emptyCount} vide(s))</strong>
+                <div style="font-size:11.5px; color:var(--text-secondary); margin-top:2px;">Préserve vos ${filledCount} commentaire(s) déjà saisi(s) et génère une analyse métier structurée (acteurs, variables, conditions et anomalies détectées).</div>
+              </div>
+            </label>
+
+            <label style="display:flex; align-items:flex-start; gap:8px; cursor:pointer;">
+              <input type="radio" name="pmgSmartDocMode" value="all" ${activeMode === 'all' ? 'checked' : ''} onchange="updatePmgSmartDocPreview(true)" style="margin-top:3px;">
+              <div>
+                <strong>🔄 Régénérer tous les commentaires du périmètre (${scoped.length} activités)</strong>
+                <div style="font-size:11.5px; color:var(--text-secondary); margin-top:2px;">Remplace les commentaires existants par une synthèse à jour avec détection des manques (entités, groupes, I/O, orphelins, anomalies) et aperçu Avant / Après.</div>
+              </div>
+            </label>
+
+            <label style="display:flex; align-items:flex-start; gap:8px; cursor:pointer;">
+              <input type="radio" name="pmgSmartDocMode" value="custom" ${activeMode === 'custom' ? 'checked' : ''} onchange="updatePmgSmartDocPreview(true)" style="margin-top:3px;">
+              <div style="flex:1;">
+                <strong>✍️ Appliquer un commentaire personnalisé en masse</strong>
+                <div style="font-size:11.5px; color:var(--text-secondary); margin-top:2px;">Saisissez une note commune (avec variables dynamiques optionnelles) à appliquer aux ${scoped.length} activité(s) du périmètre choisi.</div>
+                <div id="pmgSmartDocCustomWrap" style="margin-top:8px; display:${activeMode === 'custom' ? 'block' : 'none'};">
+                  <input type="text" id="pmgSmartDocCustomInput" value="${escAttr(activeCustom)}" oninput="updatePmgSmartDocPreview()" style="width:100%; height:36px; font-size:12.5px; border-radius:8px; border:1px solid var(--border-color); background:var(--bg-card); color:var(--text-primary); padding:6px 10px; box-sizing:border-box;">
+                </div>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <div id="pmgSmartDocDynamicPanel" style="border:1px solid var(--border-color); border-radius:10px; padding:12px 14px; background:var(--bg-card); display:flex; flex-direction:column; gap:8px;">
+          <div id="pmgSmartDocPreviewHeader" style="font-size:12px; color:var(--text-primary);"></div>
+          <div id="pmgSmartDocDiagToolbar" style="padding-bottom:6px; border-bottom:1px solid var(--border-color);"></div>
+          <div id="pmgSmartDocPreviewList" style="max-height:210px; overflow-y:auto; padding-right:4px;"></div>
+        </div>
+      </div>
+
+      <div class="pmg-shared-guide-footer">
+        <div id="pmgSmartDocImpactCount" style="font-size:12px; color:var(--text-secondary);"></div>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          ${filledCount > 0 ? `<button type="button" class="btn-ghost" style="padding:7px 12px; font-size:11.5px; color:#dc2626;" onclick="clearPmgSmartDocInScope()" title="Vider tous les commentaires du périmètre sélectionné">🧹 Vider (${filledCount})</button>` : ''}
+          <button type="button" class="btn-ghost" style="padding:7px 14px; font-size:12px;" onclick="closePmgSmartDocModal()">Annuler</button>
+          <button type="button" class="btn-primary" style="padding:7px 16px; font-size:12px; font-weight:700;" onclick="applyPmgSmartDoc()">📝 Appliquer la documentation</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.body.appendChild(host);
+  window.updatePmgSmartDocPreview();
+  window._pmgSmartDocEscHandler = (e) => {
+    if (e.key === 'Escape') window.closePmgSmartDocModal();
+  };
+  document.addEventListener('keydown', window._pmgSmartDocEscHandler);
+};
+
+window.openPmgSmartDocModal = function() {
+  // Pré-sélectionner le projet actif si un projet unique est filtré
+  if (window.pmgSelectedProjectId && window.pmgSelectedProjectId !== 'all') {
+    window.pmgSmartDocSelectedProjects = new Set([window.pmgSelectedProjectId]);
+  } else {
+    window.pmgSmartDocSelectedProjects = null;
+  }
+  window.renderPmgSmartDocModal();
+};
+
+window.autoFillPmgMissingDoc = function() {
+  window.openPmgSmartDocModal();
 };
 
 // =========================================================================

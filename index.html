@@ -2764,24 +2764,24 @@
                       <div class="form-group" style="margin:0">
                         <label class="input-label">Nom du Processus / Projet *</label>
                         <div class="pmg-editable-wrap">
-                          <input type="text" id="pmgProcessNameStep" class="pmg-input-field" value="Processus Principal"
-                            placeholder="Ex: Gestion des Commandes" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStep1Metadata()">
+                          <input type="text" id="pmgProcessNameStep" class="pmg-input-field" value=""
+                            readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStep1Metadata()">
                           <button type="button" class="pmg-edit-toggle" onclick="event.preventDefault(); togglePmgEditableField(this);" title="Modifier ce champ" aria-label="Modifier ce champ">✏️</button>
                         </div>
                       </div>
                       <div class="form-group" style="margin:0">
                         <label class="input-label">ID Technique (Process ID) *</label>
                         <div class="pmg-editable-wrap">
-                          <input type="text" id="pmgProcessIdStep" class="pmg-input-field" value="process-principal"
-                            placeholder="Ex: order-processing" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStep1Metadata()">
+                          <input type="text" id="pmgProcessIdStep" class="pmg-input-field" value=""
+                            readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStep1Metadata()">
                           <button type="button" class="pmg-edit-toggle" onclick="event.preventDefault(); togglePmgEditableField(this);" title="Modifier ce champ" aria-label="Modifier ce champ">✏️</button>
                         </div>
                       </div>
                       <div class="form-group" style="margin:0">
                         <label class="input-label">Propriétaire Métier (Owner)</label>
                         <div class="pmg-editable-wrap">
-                          <input type="text" id="pmgProcessOwnerStep" class="pmg-input-field" value="Direction Métier"
-                            placeholder="Ex: Équipe Financière" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStep1Metadata()">
+                          <input type="text" id="pmgProcessOwnerStep" class="pmg-input-field" value=""
+                            readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStep1Metadata()">
                           <button type="button" class="pmg-edit-toggle" onclick="event.preventDefault(); togglePmgEditableField(this);" title="Modifier ce champ" aria-label="Modifier ce champ">✏️</button>
                         </div>
                       </div>
@@ -2789,7 +2789,7 @@
                         <label class="input-label">Modélisateur / Réalisateur</label>
                         <div class="pmg-editable-wrap">
                           <input type="text" id="pmgExporterStep" class="pmg-input-field"
-                            value="Équipe PMG / Modélisateur" placeholder="Ex: Ayoub BENKHIROUN"
+                            value=""
                             readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStep1Metadata()">
                           <button type="button" class="pmg-edit-toggle" onclick="event.preventDefault(); togglePmgEditableField(this);" title="Modifier ce champ" aria-label="Modifier ce champ">✏️</button>
                         </div>
@@ -2804,25 +2804,25 @@
                       <div class="form-group" style="margin:0">
                         <label class="input-label">Version du Processus</label>
                         <div class="pmg-editable-wrap">
-                          <input type="text" id="pmgProcessVersionStep" class="pmg-input-field" value="v1.0.0"
-                            placeholder="Ex: v1.0.0" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStep1Metadata()">
+                          <input type="text" id="pmgProcessVersionStep" class="pmg-input-field" value=""
+                            readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStep1Metadata()">
                           <button type="button" class="pmg-edit-toggle" onclick="event.preventDefault(); togglePmgEditableField(this);" title="Modifier ce champ" aria-label="Modifier ce champ">✏️</button>
                         </div>
                       </div>
-                                            <div class="form-group" style="margin:0">
+                      <div class="form-group" style="margin:0">
                         <label class="input-label">Version plateforme Camunda</label>
                         <div class="pmg-editable-wrap">
                           <input type="text" id="pmgPlatformVersionStep" class="pmg-input-field" value=""
-                            placeholder="Ex: Camunda Cloud 8.8.0" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStep1Metadata()"
+                            readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStep1Metadata()"
                             title="modeler:executionPlatform + modeler:executionPlatformVersion">
-                          <button type="button" class="pmg-edit-toggle" onclick="event.preventDefault(); togglePmgEditableField(this);" title="modifier ce champ" aria-label="modifier ce champ">✏️</button>
+                          <button type="button" class="pmg-edit-toggle" onclick="event.preventDefault(); togglePmgEditableField(this);" title="Modifier ce champ" aria-label="Modifier ce champ">✏️</button>
                         </div>
                       </div>
-<div class="form-group" style="margin:0">
-                        <label class="input-label">Acronymes / Badges projet (En-tête Excel)</label>
+                      <div class="form-group" style="margin:0">
+                        <label class="input-label">Acronymes / Badges projet</label>
                         <div class="pmg-editable-wrap">
                           <input type="text" id="pmgProjectBadgesStep" class="pmg-input-field"
-                            value="CDD / CPE / SGP / SP0 / DMN" placeholder="Ex: CDD / CPE / SGP / SP0 / DMN"
+                            value=""
                             readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStep1Metadata()">
                           <button type="button" class="pmg-edit-toggle" onclick="event.preventDefault(); togglePmgEditableField(this);" title="Modifier ce champ" aria-label="Modifier ce champ">✏️</button>
                         </div>
@@ -2830,8 +2830,8 @@
                       <div class="form-group" style="margin:0">
                         <label class="input-label">Processus Fille par défaut</label>
                         <div class="pmg-editable-wrap">
-                          <input type="text" id="pmgDefaultProcessFilleStep" class="pmg-input-field" value="NA"
-                            placeholder="Ex: NA ou VDR" readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStep1Metadata()">
+                          <input type="text" id="pmgDefaultProcessFilleStep" class="pmg-input-field" value=""
+                            readonly onblur="lockPmgEditableField(this)" oninput="syncPmgStep1Metadata()">
                           <button type="button" class="pmg-edit-toggle" onclick="event.preventDefault(); togglePmgEditableField(this);" title="Modifier ce champ" aria-label="Modifier ce champ">✏️</button>
                         </div>
                       </div>
@@ -2844,9 +2844,8 @@
                     <div class="form-group" style="margin:0">
                       <div class="pmg-editable-wrap">
                         <textarea id="pmgProcessDescStep" class="pmg-input-field" rows="3"
-                          placeholder="Description extraite ou à compléter..."
                           readonly onblur="lockPmgEditableField(this)"
-                          oninput="syncPmgStep1Metadata()">Cartographie d'activités et gouvernance PMG.</textarea>
+                          oninput="syncPmgStep1Metadata()"></textarea>
                         <button type="button" class="pmg-edit-toggle" onclick="event.preventDefault(); togglePmgEditableField(this);" title="Modifier ce champ" aria-label="Modifier ce champ">✏️</button>
                       </div>
                     </div>
@@ -2969,15 +2968,28 @@
                   <!-- Vue Camunda BPMN (lecture seule : zoom / pan) -->
                   <div id="pmgCamundaViewerContainer" class="pmg-camunda-viewer-container" style="display: none; margin-top: 10px;">
                     <div class="pmg-camunda-viewer-toolbar">
-                      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                        <span style="font-weight: 600; font-size: 13px; color: var(--text-primary);">🗺️ Diagramme Camunda (lecture seule)</span>
-                        <select id="pmgCamundaFileSelect" class="pmg-input-field" style="height: 32px; font-size: 12px; min-width: 220px; max-width: 360px;"
-                          onchange="pmgCamundaLoadSelectedFile()" title="Fichier BPMN à afficher"></select>
+                      <div class="pmg-camunda-toolbar-left">
+                        <span class="pmg-camunda-toolbar-title">
+                          🗺️ Diagramme Camunda
+                          <span class="pmg-camunda-readonly-badge">Lecture seule</span>
+                        </span>
+                        <div class="pmg-camunda-selectors">
+                          <div class="pmg-camunda-select-group" id="pmgCamundaProjectGroup">
+                            <label class="pmg-camunda-select-label" for="pmgCamundaProjectSelect">Projet</label>
+                            <select id="pmgCamundaProjectSelect" class="pmg-camunda-select pmg-camunda-select--project"
+                              onchange="pmgCamundaOnProjectChange()" title="Sélectionner le projet BPMN"></select>
+                          </div>
+                          <div class="pmg-camunda-select-group">
+                            <label class="pmg-camunda-select-label" for="pmgCamundaFileSelect">Fichier BPMN</label>
+                            <select id="pmgCamundaFileSelect" class="pmg-camunda-select pmg-camunda-select--file"
+                              onchange="pmgCamundaLoadSelectedFile()" title="Fichier BPMN du projet sélectionné"></select>
+                          </div>
+                        </div>
                       </div>
-                      <div style="display: flex; gap: 6px; align-items: center;">
-                        <button type="button" class="btn-ghost" style="padding: 4px 10px; font-size: 11px; height: 32px;" onclick="pmgCamundaZoomIn()" title="Zoom avant">🔍 +</button>
-                        <button type="button" class="btn-ghost" style="padding: 4px 10px; font-size: 11px; height: 32px;" onclick="pmgCamundaZoomOut()" title="Zoom arrière">🔍 −</button>
-                        <button type="button" class="btn-ghost" style="padding: 4px 10px; font-size: 11px; height: 32px;" onclick="pmgCamundaZoomFit()" title="Ajuster à la vue">📐 Ajuster</button>
+                      <div class="pmg-camunda-toolbar-actions">
+                        <button type="button" class="btn-ghost pmg-camunda-zoom-btn" onclick="pmgCamundaZoomIn()" title="Zoom avant">🔍 +</button>
+                        <button type="button" class="btn-ghost pmg-camunda-zoom-btn" onclick="pmgCamundaZoomOut()" title="Zoom arrière">🔍 −</button>
+                        <button type="button" class="btn-ghost pmg-camunda-zoom-btn" onclick="pmgCamundaZoomFit()" title="Ajuster à la vue">📐 Ajuster</button>
                       </div>
                     </div>
                     <div id="pmgCamundaViewerCanvas" class="pmg-camunda-viewer-canvas"></div>
@@ -3036,7 +3048,7 @@
                     style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; flex-wrap: wrap; gap: 10px;">
                     <div>
                       <h4 style="font-size: 14px; font-weight: 600; color: var(--text-primary); margin: 0;">
-                        Étape 3 : Entités &amp; Groupes Utilisateurs (Pools / Rôles)
+                        Étape 3 : Entités &amp; Groupes Utilisateurs
                       </h4>
                       <div style="font-size: 12px; color: var(--text-secondary); margin-top: 4px;">
                         Entités extraites automatiquement des Pools BPMN. Modifiables si nécessaire.
@@ -3065,7 +3077,11 @@
                       <button type="button" class="pmg-filter-pill-btn" id="pmgChipStep3NoGroup" onclick="togglePmgStep3Preset('noGroup')">⚠️ Sans Groupe</button>
                       <button type="button" class="pmg-filter-pill-btn" id="pmgChipStep3Inherited" onclick="togglePmgStep3Preset('inherited')">Parent racine / Hérité du parent</button>
                     </div>
-                    <button type="button" class="pmg-filter-reset-btn" onclick="resetPmgStep3Filters()">🔄 Réinitialiser les filtres</button>
+                    <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+                      <button type="button" class="btn-ghost pmg-table-fold-btn" onclick="expandAllPmgTableProjects(3)" title="Déplier tous les projets">Tout déplier</button>
+                      <button type="button" class="btn-ghost pmg-table-fold-btn" onclick="collapseAllPmgTableProjects(3)" title="Replier tous les projets">Tout replier</button>
+                      <button type="button" class="pmg-filter-reset-btn" onclick="resetPmgStep3Filters()">🔄 Réinitialiser les filtres</button>
+                    </div>
                   </div>
 
                   <div class="tbl-wrap pmg-step3-table-wrap"
@@ -3179,7 +3195,11 @@
                       <button type="button" class="pmg-filter-pill-btn" id="pmgChipStep4WithOutputs" onclick="togglePmgStep4Preset('withOutputs')">📤 Avec Outputs</button>
                       <button type="button" class="pmg-filter-pill-btn" id="pmgChipStep4NoVars" onclick="togglePmgStep4Preset('noVars')">⚠️ Sans Variables I/O</button>
                     </div>
-                    <button type="button" class="pmg-filter-reset-btn" onclick="resetPmgStep4Filters()">🔄 Réinitialiser les filtres</button>
+                    <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+                      <button type="button" class="btn-ghost pmg-table-fold-btn" onclick="expandAllPmgTableProjects(4)" title="Déplier tous les projets">Tout déplier</button>
+                      <button type="button" class="btn-ghost pmg-table-fold-btn" onclick="collapseAllPmgTableProjects(4)" title="Replier tous les projets">Tout replier</button>
+                      <button type="button" class="pmg-filter-reset-btn" onclick="resetPmgStep4Filters()">🔄 Réinitialiser les filtres</button>
+                    </div>
                   </div>
 
                   <div class="tbl-wrap pmg-step3-table-wrap"
@@ -3293,8 +3313,8 @@
                     <div style="display: flex; gap: 8px; flex-wrap: wrap;">
                       <button class="btn-ghost"
                         style="padding: 4px 10px; font-size: 11px; height: 32px; border-color: var(--brand-primary); color: var(--brand-primary); font-weight: 700; background: rgba(0, 156, 215, 0.08);"
-                        onclick="autoFillPmgMissingDoc()">
-                        ✨ Assistant IA : Suggérer Documentation
+                        onclick="openPmgSmartDocModal()">
+                        📝 Documentation intelligente
                       </button>
                       <!-- Masqué temporairement
                       <button class="btn-ghost" style="padding: 4px 10px; font-size: 11px; height: 32px;"
@@ -3323,9 +3343,12 @@
                       <button type="button" class="pmg-filter-pill-btn" id="pmgChipStep5Call" onclick="togglePmgStep5Preset('Call Activity')">📁 Call Activity</button>
                       <button type="button" class="pmg-filter-pill-btn" id="pmgChipStep5Auto" onclick="togglePmgStep5Preset('Automatique')">⚙️ Automatique</button>
                       <button type="button" class="pmg-filter-pill-btn" id="pmgChipStep5Manual" onclick="togglePmgStep5Preset('Manuelle')">👤 Manuelle</button>
-                      <button type="button" class="pmg-filter-pill-btn" id="pmgChipStep5NoDoc" onclick="togglePmgStep5Preset('noDoc')">⚠️ Sans Doc</button>
                     </div>
-                    <button type="button" class="pmg-filter-reset-btn" onclick="resetPmgStep5Filters()">🔄 Réinitialiser les filtres</button>
+                    <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+                      <button type="button" class="btn-ghost pmg-table-fold-btn" onclick="expandAllPmgTableProjects(5)" title="Déplier tous les projets">Tout déplier</button>
+                      <button type="button" class="btn-ghost pmg-table-fold-btn" onclick="collapseAllPmgTableProjects(5)" title="Replier tous les projets">Tout replier</button>
+                      <button type="button" class="pmg-filter-reset-btn" onclick="resetPmgStep5Filters()">🔄 Réinitialiser les filtres</button>
+                    </div>
                   </div>
 
                   <!-- Container pour Grille Globale Éditable Excel-Like -->
@@ -3338,19 +3361,19 @@
                     style="max-height: 440px; overflow: auto; border: 1px solid var(--border-color); border-radius: var(--border-radius-md);">
                     <table class="pmg-step3-table" style="width: 100%; font-size: 12px; border-collapse: separate; border-spacing: 0; table-layout: fixed;">
                       <colgroup>
-                        <col style="width: 28%">
-                        <col style="width: 16%">
-                        <col style="width: 16%">
-                        <col style="width: 20%">
+                        <col style="width: 26%">
+                        <col style="width: 15%">
+                        <col style="width: 15%">
+                        <col style="width: 24%">
                         <col style="width: 20%">
                       </colgroup>
                       <thead style="position: sticky; top: 0; z-index: 5; background: var(--bg-card);">
                         <tr style="background: var(--bg-card); border-bottom: 1px solid var(--border-color);">
-                          <th style="padding: 8px;">Activité (Hiérarchie)</th>
-                          <th style="padding: 8px;">Processus père</th>
-                          <th style="padding: 8px;">Mode de Réalisation</th>
-                          <th style="padding: 8px;">Applicable dans quel cas ? (Condition)</th>
-                          <th style="padding: 8px;">Commentaire / Documentation</th>
+                          <th style="padding: 8px; white-space: normal; line-height: 1.3; vertical-align: middle;">Activité (Hiérarchie)</th>
+                          <th style="padding: 8px; white-space: normal; line-height: 1.3; vertical-align: middle;">Processus père</th>
+                          <th style="padding: 8px; white-space: normal; line-height: 1.3; vertical-align: middle;">Mode de Réalisation</th>
+                          <th style="padding: 8px; white-space: normal; line-height: 1.3; vertical-align: middle;">Applicable dans quel cas ? (Condition)</th>
+                          <th style="padding: 8px; white-space: normal; line-height: 1.3; vertical-align: middle;">Commentaire / Documentation</th>
                         </tr>
                         <tr class="pmg-col-filter-row">
                           <th>
@@ -3374,9 +3397,12 @@
                             </select>
                           </th>
                           <th>
-                            <div class="pmg-col-filter-input-wrap">
-                              <input type="text" id="pmgFilterStep5Case" class="pmg-col-filter-input" placeholder="🔍 Filtrer condition..." oninput="onPmgStep5FilterChange()">
-                              <button class="pmg-col-filter-clear" onclick="clearPmgStep5ColFilter('case')">×</button>
+                            <div class="pmg-parent-combo" id="pmgStep5CaseCombo">
+                              <div class="pmg-col-filter-input-wrap pmg-parent-combo-wrap">
+                                <input type="text" id="pmgFilterStep5Case" class="pmg-col-filter-input" placeholder="🔍 Filtrer condition..." autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="pmgFilterStep5CaseList" onfocus="openPmgStep5CaseCombo()" oninput="onPmgStep5CaseComboInput()" onkeydown="if(event.key==='Escape') closePmgStep5CaseCombo()">
+                                <button type="button" class="pmg-parent-combo-toggle" onclick="togglePmgStep5CaseCombo()" title="Filtrer par conditions enchaînées" aria-label="Filtrer par conditions enchaînées">▾</button>
+                              </div>
+                              <div id="pmgFilterStep5CaseList" class="pmg-parent-combo-list" role="listbox" hidden></div>
                             </div>
                           </th>
                           <th>
@@ -4749,7 +4775,7 @@
           <span style="font-size:22px;">👥</span>
           <div>
             <h3 style="font-size:16px; font-weight:700; color:var(--text-primary); margin:0;">
-              Mappage des Groupes Utilisateurs &amp; Entités Responsables (Pools)
+              Mappage des Groupes Utilisateurs &amp; Entités Responsables
             </h3>
             <div style="font-size:12px; color:var(--text-secondary); margin-top:2px;">
               Acteurs couleurs (DCI/CDD/OPS) + candidateGroups BPMN. Modifiez la cible puis appliquez aux User Tasks.
@@ -4765,11 +4791,11 @@
 
       <div style="display:flex; justify-content:space-between; align-items:center; border-top:1px solid var(--border-color); padding-top:14px; flex-wrap:wrap; gap:10px;">
         <div style="font-size:11.5px; color:var(--text-secondary);">
-          💡 Ce mappage permet d'aligner les rôles opérationnels avec la structure organisationnelle (Pools / Entités).
+          💡 Ce mappage permet d'aligner les rôles opérationnels avec la structure organisationnelle (Entités).
         </div>
         <div style="display:flex; gap:10px;">
           <button class="btn-ghost" onclick="closePmgUserGroupMappingModal()">Fermer</button>
-          <button class="btn-primary" style="padding:6px 16px; font-weight:600;" onclick="applyPmgUserGroupMappings()">
+          <button id="btnApplyPmgUgMapping" class="btn-primary" style="padding:6px 16px; font-weight:600;" onclick="applyPmgUserGroupMappings()">
             🚀 Appliquer le Mappage à Toutes les User Tasks
           </button>
         </div>
