@@ -5219,7 +5219,8 @@ window.resolvePmgActorFromColors = function(colors) {
   return '';
 };
 
-window.parseBpmnBatchForPmg = function(fileEntries) {
+window.parseBpmnBatchForPmg = function(fileEntries, options = {}) {
+  options = options || {};
   const parser = new DOMParser();
   const processCatalog = new Map(); // processId -> ProcessData
   const allCalledElements = new Set();
@@ -6109,7 +6110,7 @@ window.parseBpmnBatchForPmg = function(fileEntries) {
 
   // Support explicit user selection of parents
   let effectiveRoots = detectedRoots;
-  if (window.pmgExplicitParents && window.pmgExplicitParents.size > 0) {
+  if (options.usePmgExplicitParents !== false && window.pmgExplicitParents && window.pmgExplicitParents.size > 0) {
     const chosen = [];
     window.pmgExplicitParents.forEach(pId => {
       if (processCatalog.has(pId)) chosen.push(processCatalog.get(pId));

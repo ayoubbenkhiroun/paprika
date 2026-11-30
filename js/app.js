@@ -304,7 +304,7 @@ let selectedVarForInspection = null;
 let procNetworkGraph = null;
 
 // ---------- Module & Subprocess State Variables ----------
-let currentModule = 'bpmn-lint'; // 'variables', 'subprocesses', 'bpmn-naming', 'bpmn-lint', 'pmg', 'roi' or 'diff'
+let currentModule = 'bpmn-lint'; // 'variables', 'subprocesses', 'bpmn-naming', 'bpmn-lint', 'pmg', 'process-identity', 'roi' or 'diff'
 let allSubprocessRows = [];
 let filteredSubprocessRows = [];
 let rawSubprocessFileData = [];
@@ -2297,6 +2297,7 @@ function switchTab(name, skipLoader = false){
     'pmg-import': 'Importation du BPMN (PMG)',
     'pmg-dashboard': 'Étude & Gouvernance PMG',
     'pmg-matrix': 'Matrice des Activités PMG',
+    'process-identity': 'Fiche d’identité des processus',
     'diff': 'Comparateur de Versions BPMN (Diff)',
     'test-gen': 'Studio de Génération de Tests BPMN & Scénarios',
     'academy': 'Paprika Academy — Hub de Modélisation & Bonnes Pratiques',
@@ -2319,6 +2320,7 @@ function switchTab(name, skipLoader = false){
     const singleMenuMap = {
       'guide': 'btn-mod-guide',
       'diff': 'btn-mod-diff',
+      'process-identity': 'btn-mod-process-identity',
       'test-gen': 'btn-mod-tests',
       'academy': 'btn-mod-academy',
       'data-catalog': 'btn-mod-data-catalog'
@@ -5234,6 +5236,7 @@ window.switchModule = function(moduleName) {
   const btnSubs = document.getElementById('btn-mod-subprocesses');
   const btnBpmnLint = document.getElementById('btn-mod-bpmn-lint');
   const btnPmg = document.getElementById('btn-mod-pmg');
+  const btnProcessIdentity = document.getElementById('btn-mod-process-identity');
   const btnDiff = document.getElementById('btn-mod-diff');
   const btnTests = document.getElementById('btn-mod-tests');
   const btnAcademy = document.getElementById('btn-mod-academy');
@@ -5243,6 +5246,7 @@ window.switchModule = function(moduleName) {
   if (btnSubs) btnSubs.classList.toggle('active', moduleName === 'subprocesses');
   if (btnBpmnLint) btnBpmnLint.classList.toggle('active', moduleName === 'bpmn-lint');
   if (btnPmg) btnPmg.classList.toggle('active', moduleName === 'pmg');
+  if (btnProcessIdentity) btnProcessIdentity.classList.toggle('active', moduleName === 'process-identity');
   if (btnDiff) btnDiff.classList.toggle('active', moduleName === 'diff');
   if (btnTests) btnTests.classList.toggle('active', moduleName === 'test-gen');
   if (btnAcademy) btnAcademy.classList.toggle('active', moduleName === 'academy');
@@ -5255,6 +5259,7 @@ window.switchModule = function(moduleName) {
   const groupSubs = document.getElementById('group-subprocesses');
   const groupBpmnLint = document.getElementById('group-bpmn-lint');
   const groupPmg = document.getElementById('group-pmg');
+  const groupProcessIdentity = document.getElementById('group-process-identity');
   const groupDiff = document.getElementById('group-diff');
   const groupTests = document.getElementById('group-tests');
   const groupAcademy = document.getElementById('group-academy');
@@ -5264,6 +5269,7 @@ window.switchModule = function(moduleName) {
   if (groupSubs) groupSubs.classList.toggle('expanded', moduleName === 'subprocesses');
   if (groupBpmnLint) groupBpmnLint.classList.toggle('expanded', moduleName === 'bpmn-lint');
   if (groupPmg) groupPmg.classList.toggle('expanded', moduleName === 'pmg');
+  if (groupProcessIdentity) groupProcessIdentity.classList.toggle('expanded', moduleName === 'process-identity');
   if (groupDiff) groupDiff.classList.toggle('expanded', moduleName === 'diff');
   if (groupTests) groupTests.classList.toggle('expanded', moduleName === 'test-gen');
   if (groupAcademy) groupAcademy.classList.toggle('expanded', moduleName === 'academy');
@@ -5351,6 +5357,11 @@ window.switchModule = function(moduleName) {
     switchTab('pmg-import');
     if (typeof initPmgModule === 'function') {
       initPmgModule();
+    }
+  } else if (moduleName === 'process-identity') {
+    switchTab('process-identity');
+    if (typeof initProcessIdentityModule === 'function') {
+      initProcessIdentityModule();
     }
   } else if (moduleName === 'diff') {
     switchTab('diff');

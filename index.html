@@ -21,6 +21,7 @@
     rel="stylesheet">
   <link rel="icon" type="image/png" href="img/loading.png">
   <link rel="stylesheet" href="css/style.css?v=2026_c8_v3.0.0">
+  <link rel="stylesheet" href="css/process_identity.css?v=1">
   <script>
     if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
       navigator.serviceWorker.getRegistrations().then(function (regs) {
@@ -387,6 +388,18 @@
               <span>Matrice PMG</span>
             </button>
           </div>
+        </div>
+
+        <!-- Groupe Fiche d'identité des processus -->
+        <div class="menu-group" id="group-process-identity">
+          <button id="btn-mod-process-identity" class="menu-header" onclick="switchModule('process-identity')">
+            <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none"
+              stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7 3h7l5 5v13H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" />
+              <path d="M14 3v5h5M9 13h6M9 17h6" />
+            </svg>
+            <span>Fiche d'identité des processus</span>
+          </button>
         </div>
 
         <!-- Groupe Générateur de Tests -->
@@ -4135,6 +4148,33 @@
           </div>
         </div>
 
+        <!-- Panel Fiche d'identité des processus -->
+        <div class="panel" id="panel-process-identity">
+          <div class="pi-module">
+            <section class="pi-intro">
+              <div>
+                <span class="pi-eyebrow">GOUVERNANCE &amp; ARCHITECTURE</span>
+                <h2>Fiche d'identité des processus</h2>
+                <p>Importez un ou plusieurs fichiers BPMN Camunda pour extraire les informations documentables et préparer une fiche Confluence.</p>
+              </div>
+              <button type="button" class="btn-ghost" id="processIdentityReset">Réinitialiser</button>
+            </section>
+            <div class="pi-message" id="processIdentityMessage" role="status" aria-live="polite" hidden></div>
+            <div class="pi-upload-zone" id="processIdentityDropZone" tabindex="0" role="button" aria-label="Sélectionner ou déposer des fichiers BPMN">
+              <input type="file" id="processIdentityFileInput" accept=".bpmn,.xml" multiple hidden>
+              <div class="pi-upload-icon" aria-hidden="true">⇧</div>
+              <strong>Déposer vos fichiers BPMN ici ou cliquer pour les sélectionner</strong>
+              <span>Importation multiple · .bpmn ou .xml · limite de 50 Mo par fichier</span>
+            </div>
+            <div id="processIdentityResults">
+              <div class="pi-empty-state">
+                <strong>Aucun processus chargé</strong>
+                <span>Importez un ou plusieurs fichiers BPMN pour générer les fiches d'identité.</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- Panel Comparateur de Versions BPMN (Diff) -->
         <div class="panel" id="panel-diff">
           <div class="diff-container" style="max-width:1150px; margin:0 auto;">
@@ -5858,6 +5898,7 @@
   <script src="js/autofix.js?v=2026_c8_v3.0.0"></script>
   <script src="js/cmd_palette.js?v=2026_c8_v3.0.0"></script>
   <script src="js/pmg.js?v=2026_c8_v3.0.0"></script>
+  <script src="js/process_identity.js?v=1"></script>
   <script src="js/bpmn_lint.js?v=2026_c8_v3.0.6"></script>
   <script src="js/bpmn_lint_landscape.js?v=2026_c8_v3.0.0"></script>
   <script src="js/test_gen.js?v=2026_c8_v3.0.0"></script>

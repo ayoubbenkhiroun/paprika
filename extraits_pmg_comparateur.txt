@@ -1,0 +1,1176 @@
+EXTRAITS PMG ET COMPARATEUR DE VERSIONS
+Sources : js/pmg.js, index.html et js/app.js
+
+1. Fonction parseBpmnBatchForPmg - js/pmg.js
+window.parseBpmnBatchForPmg = function(fileEntries) {
+  const parser = new DOMParser();
+  const processCatalog = new Map(); // processId -> ProcessData
+  const allCalledElements = new Set();
+  const callersMap = new Map(); // calledElementId -> Array of { callerProcId, callerProcName, callActId, callActName, fileName }
+  const parsedFiles = [];
+
+  const TYPE_LABELS = {
+    'usertask': 'User Task',
+    'servicetask': 'Service Task',
+    'manualtask': 'Manual Task',
+    'scripttask': 'Script Task',
+    'sendtask': 'Send Task',
+    'receivetask': 'Receive Task',
+    'businessruletask': 'Business Rule Task',
+    'task': 'Task (Générique)',
+    'callactivity': 'Call Activity',
+    'subprocess': 'Sous-processus'
+  };
+
+  fileEntries.forEach(entry => {
+    try {
+      const xmlDoc = parser.parseFromString(entry.content, "application/xml");
+      const parserError = xmlDoc.querySelector('parsererror');
+      if (parserError) {
+        console.warn(`Erreur de parsing XML dans ${entry.fileName}:`, parserError.textContent);
+        return;
+      }
+
+      parsedFiles.push(entry.fileName);
+
+      // Extract BPMNDI Coordinates (X, Y, Width, Height) + codes couleur → acteurs
+      const shapeMap = new Map();
+      const shapes = xmlDoc.querySelectorAll('BPMNShape, bpmndi\\:BPMNShape');
+      shapes.forEach(sh => {
+        const bpmnEl = sh.getAttribute('bpmnElement');
+        if (!bpmnEl) return;
+        const colors = window.extractPmgShapeColors(sh);
+        const actorFromColor = window.resolvePmgActorFromColors(colors);
+        const bounds = sh.querySelector('Bounds, dc\\:Bounds, bpmndi\\:Bounds');
+        const x = bounds ? (parseFloat(bounds.getAttribute('x')) || 0) : 0;
+        const y = bounds ? (parseFloat(bounds.getAttribute('y')) || 0) : 0;
+        const w = bounds ? (parseFloat(bounds.getAttribute('width')) || 0) : 0;
+        const h = bounds ? (parseFloat(bounds.getAttribute('height')) || 0) : 0;
+        shapeMap.set(bpmnEl, { x, y, width: w, height: h, colors, actorFromColor });
+      });
+
+      // 1. Participant / Pool mapping
+      const processIdToPool = new Map();
+      const participants = xmlDoc.querySelectorAll('participant, bpmn\\:participant');
+      participants.forEach(p => {
+        const procRef = p.getAttribute('processRef');
+        const partName = p.getAttribute('name') || p.getAttribute('id') || '';
+        if (procRef && partName) processIdToPool.set(procRef, partName);
+      });
+
+      // 2. Extract each Process in this XML
+      const processes = xmlDoc.querySelectorAll('process, bpmn\\:process');
+      processes.forEach(procEl => {
+        const procId = procEl.getAttribute('id') || `Process_${Math.random().toString(36).substr(2, 5)}`;
+        const procName = procEl.getAttribute('name') || entry.fileName.replace(/\.(bpmn|xml)$/i, '') || procId;
+        const isExecutable = procEl.getAttribute('isExecutable') || 'false';
+        
+        const procDocEl = procEl.querySelector(':scope > documentation, :scope > bpmn\\:documentation');
+        const procDoc = procDocEl ? procDocEl.textContent.trim() : '';
+
+        const defs = xmlDoc.documentElement;
+        const exporter = defs.getAttribute('exporter') || 'Camunda Modeler';
+        const exporterVersion = defs.getAttribute('exporterVersion') || '5.x';
+        const executionPlatform =
+          defs.getAttribute('modeler:executionPlatform') ||
+          defs.getAttribute('executionPlatform') ||
+          (typeof defs.getAttributeNS === 'function'
+            ? (defs.getAttributeNS('http://camunda.org/schema/modeler/1.0', 'executionPlatform') || '')
+            : '');
+        const executionPlatformVersion =
+          defs.getAttribute('modeler:executionPlatformVersion') ||
+          defs.getAttribute('executionPlatformVersion') ||
+          (typeof defs.getAttributeNS === 'function'
+            ? (defs.getAttributeNS('http://camunda.org/schema/modeler/1.0', 'executionPlatformVersion') || '')
+            : '');
+        const platformVersionLabel = [executionPlatform, executionPlatformVersion].filter(Boolean).join(' ').trim();
+
+        // Version métier Zeebe : <zeebe:versionTag value="version 17.2.0" />
+        const versionTag = window.extractPmgProcessVersionTag(procEl);
+
+        // 3. Lane Mapping
+        const nodeToLane = new Map();
+        const lanes = procEl.querySelectorAll('lane, bpmn\\:lane');
+        lanes.forEach(lane => {
+          const laneName = lane.getAttribute('name') || lane.getAttribute('id') || '';
+          const refs = lane.querySelectorAll('flowNodeRef, bpmn\\:flowNodeRef');
+          refs.forEach(ref => {
+            const refId = ref.textContent.trim();
+            if (refId) nodeToLane.set(refId, laneName);
+          });
+        });
+
+        // 4. Gateways & Sequence flows mapping
+        const gatewayNames = new Map();
+        const gatewayDefaultFlow = new Map(); // gwId -> default sequenceFlow id
+        const gateways = procEl.querySelectorAll('exclusiveGateway, bpmn\\:exclusiveGateway, inclusiveGateway, bpmn\\:inclusiveGateway, complexGateway, bpmn\\:complexGateway, eventBasedGateway, bpmn\\:eventBasedGateway');
+        gateways.forEach(gw => {
+          const gwId = gw.getAttribute('id');
+          const gwName = gw.getAttribute('name') || '';
+          if (gwId) {
+            gatewayNames.set(gwId, gwName);
+            const defFlow = gw.getAttribute('default') || '';
+            if (defFlow) gatewayDefaultFlow.set(gwId, defFlow);
+          }
+        });
+
+        const seqFlows = procEl.querySelectorAll('sequenceFlow, bpmn\\:sequenceFlow');
+        const flowAdj = new Map();
+        const reverseAdj = new Map(); // target -> [{ sourceRef, composedCond, fromGateway, gwLabel, isBypass }]
+        const incomingCount = new Map();
+
+        // Index des activités + gateways parallèles + end events du process
+        const activityNodeNames = new Map();
+        const parallelGatewayIds = new Set();
+        const endEventIds = new Set();
+        Array.from(procEl.getElementsByTagName('*')).forEach(el => {
+          if (el.prefix === 'zeebe' || el.prefix === 'camunda' || el.prefix === 'modeler') return;
+          const ln = (el.localName || '').toLowerCase();
+          const id = el.getAttribute('id');
+          if (!id) return;
+          if (ln === 'parallelgateway') {
+            parallelGatewayIds.add(id);
+            return;
+          }
+          if (ln === 'endevent') {
+            endEventIds.add(id);
+            return;
+          }
+          if (!['usertask', 'servicetask', 'manualtask', 'scripttask', 'sendtask', 'receivetask', 'businessruletask', 'task', 'callactivity', 'subprocess'].includes(ln)) return;
+          activityNodeNames.set(id, el.getAttribute('name') || id);
+        });
+
+        seqFlows.forEach(sf => {
+          const targetRef = sf.getAttribute('targetRef');
+          const sourceRef = sf.getAttribute('sourceRef');
+          const sfId = sf.getAttribute('id') || '';
+          const sfName = (sf.getAttribute('name') || '').trim();
+          const condEl = sf.querySelector('conditionExpression, bpmn\\:conditionExpression');
+          let condText = condEl ? condEl.textContent.trim() : '';
+          const fromGateway = !!(sourceRef && gatewayNames.has(sourceRef));
+          const gwLabel = fromGateway ? (gatewayNames.get(sourceRef) || '') : '';
+          const isDefault = fromGateway && gatewayDefaultFlow.get(sourceRef) === sfId;
+          const branchLabel = sfName || (isDefault ? 'défaut' : '') || (condText ? condText : '');
+          const isBypass = fromGateway && window.isPmgBypassMigrationLabel(gwLabel);
+
+          // Libellé lisible (oui/non) sans coller le FEEL brut — réservé au fallback
+          let composedCond = '';
+          if (fromGateway && gwLabel && sfName) {
+            composedCond = `Si [${gwLabel}] = "${sfName}"`;
+          } else if (fromGateway && gwLabel && isDefault) {
+            composedCond = `Si [${gwLabel}] = "défaut"`;
+          } else if (fromGateway && gwLabel && condText) {
+            composedCond = `Si [${gwLabel}] = "${condText}"`;
+          } else if (fromGateway && gwLabel) {
+            composedCond = `Si [${gwLabel}]`;
+          } else if (sfName) {
+            composedCond = `Si "${sfName}"`;
+          } else if (condText) {
+            composedCond = `Si ${condText}`;
+          }
+
+          if (sourceRef && targetRef) {
+            if (!flowAdj.has(sourceRef)) flowAdj.set(sourceRef, []);
+            flowAdj.get(sourceRef).push(targetRef);
+            incomingCount.set(targetRef, (incomingCount.get(targetRef) || 0) + 1);
+
+            if (!reverseAdj.has(targetRef)) reverseAdj.set(targetRef, []);
+            reverseAdj.get(targetRef).push({
+              sourceRef,
+              composedCond,
+              fromGateway,
+              gwLabel,
+              isBypass,
+              branchLabel
+            });
+          }
+        });
+
+        // Remonte la chaîne amont pour « Applicable dans quel cas ? » :
+        // - ignore TOUJOURS les gateways Bypass migration (mais traverse quand même)
+        // - garde les autres conditions (ex. LP 47? / TDJ byTel = oui)
+        // - join parallèle (éventuellement imbriqué) → toutes les activités frontières
+        //   des branches (activités directes OU via d'autres gateways parallèles)
+        const collectActivitiesFromParallelJoin = function(joinId, blocked) {
+          const names = [];
+          const seenNames = new Set();
+          const addName = (n) => {
+            const name = String(n || '').trim();
+            if (!name || seenNames.has(name)) return;
+            seenNames.add(name);
+            names.push(name);
+          };
+
+          // Gateway de décision nommée (LP 47?, TDJ…) — ne pas remonter derrière
+          const isNamedDecisionGateway = function(nodeId) {
+            if (!gatewayNames.has(nodeId) || parallelGatewayIds.has(nodeId)) return false;
+            const label = String(gatewayNames.get(nodeId) || '').trim();
+            if (!label || /^Gateway_/i.test(label)) return false;
+            return !window.isPmgBypassMigrationLabel(label);
+          };
+
+          const isParallelJoin = function(nodeId) {
+            return parallelGatewayIds.has(nodeId) && (reverseAdj.get(nodeId) || []).length > 1;
+          };
+
+          const exploreFrontier = function(nodeId, localBlocked) {
+            if (!nodeId || localBlocked.has(nodeId)) return;
+            const blockedNow = new Set(localBlocked);
+            blockedNow.add(nodeId);
+
+            if (activityNodeNames.has(nodeId)) {
+              addName(activityNodeNames.get(nodeId));
+              return;
+            }
+
+            if (parallelGatewayIds.has(nodeId)) {
+              const incs = reverseAdj.get(nodeId) || [];
+              if (!incs.length) return;
+              if (incs.length > 1) {
+                // JOIN imbriqué : toutes les branches sont requises
+                incs.forEach(e => exploreFrontier(e.sourceRef, blockedNow));
+              } else {
+                // SPLIT : uniquement l'amont (ne pas élargir les sorties)
+                exploreFrontier(incs[0].sourceRef, blockedNow);
+              }
+              return;
+            }
+
+            let cur = nodeId;
+            let guard = 0;
+            while (cur && guard < 100) {
+              guard++;
+              if (activityNodeNames.has(cur)) {
+                addName(activityNodeNames.get(cur));
+                return;
+              }
+              if (parallelGatewayIds.has(cur)) {
+                exploreFrontier(cur, blockedNow);
+                return;
+              }
+              if (blockedNow.has(cur) && cur !== nodeId) return;
+              blockedNow.add(cur);
+
+              const incs = reverseAdj.get(cur) || [];
+              if (!incs.length) return;
+
+              const nonBypass = incs.filter(e => !e.isBypass);
+              const pool = nonBypass.length ? nonBypass : incs;
+
+              const poolActs = pool.filter(e => activityNodeNames.has(e.sourceRef));
+              const poolPar = pool.filter(e => parallelGatewayIds.has(e.sourceRef));
+
+              if (poolActs.length || poolPar.length) {
+                poolActs.forEach(e => addName(activityNodeNames.get(e.sourceRef)));
+                poolPar.forEach(e => exploreFrontier(e.sourceRef, blockedNow));
+                // Frères XOR (merges anonymes) : explorer, mais pas les décisions nommées (LP47…)
+                pool.filter(e => !activityNodeNames.has(e.sourceRef) && !parallelGatewayIds.has(e.sourceRef))
+                  .forEach(e => {
+                    if (isNamedDecisionGateway(e.sourceRef)) return;
+                    exploreFrontier(e.sourceRef, blockedNow);
+                  });
+                return;
+              }
+
+              if (pool.length === 1) {
+                const only = pool[0].sourceRef;
+                if (isNamedDecisionGateway(only) && !isParallelJoin(only)) {
+                  // Remonter quand même via la branche déjà suivie (arc unique)
+                  cur = only;
+                  continue;
+                }
+                cur = only;
+                continue;
+              }
+
+              // Plusieurs chemins gateway-only : explorer chaque frontière
+              pool.forEach(e => {
+                if (isNamedDecisionGateway(e.sourceRef)) return;
+                exploreFrontier(e.sourceRef, blockedNow);
+              });
+              // Si tout était décision nommée, suivre le premier non-bypass
+              if (![...pool].some(e => !isNamedDecisionGateway(e.sourceRef))) {
+                cur = pool[0].sourceRef;
+                continue;
+              }
+              return;
+            }
+          };
+
+          (reverseAdj.get(joinId) || []).forEach(edge => {
+            exploreFrontier(edge.sourceRef, blocked || new Set());
+          });
+          return names;
+        };
+
+        const collectUpstreamApplicableContext = function(nodeId) {
+          const conditions = [];
+          let precedingActivityNames = [];
+          const visited = new Set();
+          let current = nodeId;
+          let guard = 0;
+
+          while (current && guard < 120) {
+            guard++;
+            if (visited.has(current)) break;
+            visited.add(current);
+            const incomings = reverseAdj.get(current) || [];
+            if (!incomings.length) break;
+
+            // Gateway parallèle (join) : remonter TOUTES les activités des branches amont
+            if (parallelGatewayIds.has(current) && incomings.length > 1) {
+              precedingActivityNames = collectActivitiesFromParallelJoin(current, visited);
+              break;
+            }
+
+            const actEdges = incomings.filter(e => activityNodeNames.has(e.sourceRef));
+
+            // Plusieurs activités directes (join parallèle sans id détecté, ou merge multi-activités)
+            if (actEdges.length > 1) {
+              precedingActivityNames = actEdges
+                .map(e => activityNodeNames.get(e.sourceRef) || '')
+                .filter(Boolean);
+              break;
+            }
+
+            // Une seule activité directe
+            if (actEdges.length === 1 && (incomings.length === 1 || incomings.every(e => activityNodeNames.has(e.sourceRef) || e.isBypass || (e.fromGateway && e.composedCond)))) {
+              // Si join exclusif activité + bypass → prendre l'activité
+              if (actEdges.length === 1) {
+                precedingActivityNames = [activityNodeNames.get(actEdges[0].sourceRef) || ''].filter(Boolean);
+                break;
+              }
+            }
+            if (actEdges.length === 1 && incomings.length === 1) {
+              precedingActivityNames = [activityNodeNames.get(actEdges[0].sourceRef) || ''].filter(Boolean);
+              break;
+            }
+            if (actEdges.length === 1) {
+              // Join exclusif avec activité + autres arcs → activité précédente unique
+              precedingActivityNames = [activityNodeNames.get(actEdges[0].sourceRef) || ''].filter(Boolean);
+              break;
+            }
+
+            // Une seule entrée : suivre (gateway / parallèle split / autre)
+            let edge = null;
+            if (incomings.length === 1) {
+              edge = incomings[0];
+            } else {
+              // Join exclusif sans activité directe : une décision non-bypass, sinon bypass, sinon stop
+              const decisionEdges = incomings.filter(e => e.fromGateway && e.composedCond && !e.isBypass);
+              if (decisionEdges.length === 1) {
+                edge = decisionEdges[0];
+              } else {
+                const bypassEdges = incomings.filter(e => e.fromGateway && e.isBypass);
+                if (bypassEdges.length === 1 && decisionEdges.length === 0) {
+                  edge = bypassEdges[0];
+                } else {
+                  // Si toutes les sources mènent à des activités via branches → parallèle déguisé
+                  const branchActs = collectActivitiesFromParallelJoin(current, visited);
+                  if (branchActs.length > 1) {
+                    precedingActivityNames = branchActs;
+                    break;
+                  }
+                  if (branchActs.length === 1) {
+                    precedingActivityNames = branchActs;
+                    break;
+                  }
+                  break;
+                }
+              }
+            }
+
+            if (!edge) break;
+
+            if (activityNodeNames.has(edge.sourceRef)) {
+              precedingActivityNames = [activityNodeNames.get(edge.sourceRef) || ''].filter(Boolean);
+              break;
+            }
+
+            // Prochaine étape = gateway parallèle join → collecter toutes les branches
+            if (parallelGatewayIds.has(edge.sourceRef)) {
+              if (window.isPmgMeaningfulGatewayCondition(edge.composedCond, edge.branchLabel)) {
+                conditions.unshift(edge.composedCond);
+              }
+              const joinIncs = reverseAdj.get(edge.sourceRef) || [];
+              if (joinIncs.length > 1) {
+                precedingActivityNames = collectActivitiesFromParallelJoin(edge.sourceRef, visited);
+                break;
+              }
+              // Split parallèle (1 entrée) : continuer derrière
+              current = edge.sourceRef;
+              continue;
+            }
+
+            if (window.isPmgMeaningfulGatewayCondition(edge.composedCond, edge.branchLabel)) {
+              conditions.unshift(edge.composedCond);
+            }
+
+            current = edge.sourceRef;
+          }
+
+          return { conditions, precedingActivityNames };
+        };
+
+        const targetToCondition = new Map();
+        const targetToGatewayConditions = new Map();
+        const targetToPrecedingActivities = new Map();
+        // Pré-calcule pour tous les nœuds cibles des flows
+        reverseAdj.forEach((_, nodeId) => {
+          const ctx = collectUpstreamApplicableContext(nodeId);
+          if (ctx.conditions.length) targetToGatewayConditions.set(nodeId, ctx.conditions);
+          if (ctx.precedingActivityNames && ctx.precedingActivityNames.length) {
+            targetToPrecedingActivities.set(nodeId, ctx.precedingActivityNames);
+          }
+          const label = window.buildPmgApplicableCaseLabel(ctx.conditions, ctx.precedingActivityNames);
+          if (label) targetToCondition.set(nodeId, label);
+        });
+
+        // Ordre Flux BPMN — compte des flèches // (lanes/pools ignorés) :
+        // 1) Split = flèches SORTANTES : N = outDeg → N chemins à parcourir
+        //    (activités + XOR). Fin d'un chemin = flèche ENTRANTE vers un //
+        //    (Merge) OU End Event. (Captures 1–5)
+        // 2) Phase Split terminée quand les N chemins sont clos (ex. Merge à
+        //    N entrées, ou Merge + End). (Capture 2)
+        // 3) Sur un Merge : ne continuer APRÈS (ex. → SP OPS) que si TOUTES
+        //    ses flèches entrantes ont un prédécesseur déjà parcouru
+        //    (jaune OK + vert pas encore → on ne fait PAS SP OPS). (Capture 6)
+        // 4) Puis re-tester le même gateway : des sorties ? → nouveau Split
+        //    (compter N, etc.). (Capture 3)
+        const startEvents = [];
+        const startNodes = procEl.querySelectorAll('startEvent, bpmn\\:startEvent');
+        startNodes.forEach(sn => {
+          const sId = sn.getAttribute('id');
+          if (!sId) return;
+          let p = sn.parentElement;
+          while (p && p !== procEl) {
+            const ln = (p.localName || '').toLowerCase();
+            if (ln === 'subprocess' || ln === 'sub-process') return;
+            p = p.parentElement;
+          }
+          startEvents.push(sId);
+        });
+
+        const decisionGatewayIds = new Set(gatewayNames.keys());
+        const flowRank = new Map();
+        const visitedFlow = new Set();
+        const resumedPoints = new Set();
+        let currentRank = 1;
+
+        const outDeg = (id) => (flowAdj.get(id) || []).length;
+        const inDeg = (id) => (reverseAdj.get(id) || []).length;
+        const isParallelGateway = (id) => parallelGatewayIds.has(id);
+        const isParallelSplit = (id) => parallelGatewayIds.has(id) && outDeg(id) > 1;
+        const isParallelMerge = (id) => parallelGatewayIds.has(id) && inDeg(id) > 1;
+        const isDecisionSplit = (id) => decisionGatewayIds.has(id) && outDeg(id) > 1;
+        const isDecisionJoin = (id) => decisionGatewayIds.has(id) && inDeg(id) > 1;
+        const isEndEvent = (id) => endEventIds.has(id);
+
+        const parallelPredIds = (gwId) =>
+          (reverseAdj.get(gwId) || []).map((e) => (e && e.sourceRef) || e).filter(Boolean);
+
+        /** Merge prêt ? toutes les flèches entrantes ont un prédécesseur visité. */
+        const mergeInputsSatisfied = (mergeId) => {
+          const preds = parallelPredIds(mergeId);
+          if (!preds.length) return true;
+          return preds.every((p) => visitedFlow.has(p));
+        };
+
+        const sortFlowTargets = (targets) => {
+          return [...targets].sort((a, b) => {
+            const sa = shapeMap.get(a) || {};
+            const sb = shapeMap.get(b) || {};
+            const ya = sa.y != null ? sa.y : 99999;
+            const yb = sb.y != null ? sb.y : 99999;
+            if (Math.abs(ya - yb) > 15) return ya - yb;
+            const xa = sa.x != null ? sa.x : 99999;
+            const xb = sb.x != null ? sb.x : 99999;
+            if (Math.abs(xa - xb) > 15) return xa - xb;
+            return String(a).localeCompare(String(b));
+          });
+        };
+
+        const findMatchingDecisionMerge = (splitId, hardStops) => {
+          const outs = flowAdj.get(splitId) || [];
+          if (outs.length < 2) return null;
+          const mergeCounts = new Map();
+          const mergeDist = new Map();
+          outs.forEach((start) => {
+            const q = [{ id: start, d: 0 }];
+            const seen = new Set([splitId]);
+            while (q.length) {
+              const { id: n, d } = q.shift();
+              if (seen.has(n)) continue;
+              seen.add(n);
+              if (hardStops && hardStops.has(n)) continue;
+              if (isParallelGateway(n)) continue;
+              if (isDecisionJoin(n)) {
+                mergeCounts.set(n, (mergeCounts.get(n) || 0) + 1);
+                mergeDist.set(n, Math.min(mergeDist.get(n) ?? 99999, d));
+                continue;
+              }
+              (flowAdj.get(n) || []).forEach((t) => {
+                if (!seen.has(t)) q.push({ id: t, d: d + 1 });
+              });
+            }
+          });
+          let best = null;
+          let bestCount = 1;
+          let bestD = 99999;
+          mergeCounts.forEach((cnt, mid) => {
+            if (cnt < 2) return;
+            const d = mergeDist.get(mid) ?? 99999;
+            if (cnt > bestCount || (cnt === bestCount && d < bestD)) {
+              best = mid;
+              bestCount = cnt;
+              bestD = d;
+            }
+          });
+          return best;
+        };
+
+        const assignFlowNode = (id) => {
+          if (!id || visitedFlow.has(id)) return;
+          visitedFlow.add(id);
+          flowRank.set(id, currentRank++);
+        };
+
+        const pushUnique = (arr, id) => {
+          if (!id || arr.includes(id)) return;
+          arr.push(id);
+        };
+
+        /**
+         * Reprise après un parallel GW :
+         * - flèches sortantes (out>1) → nouveau Split (compter N)
+         * - sinon → successeur(s) unique(s)
+         */
+        const resumeParallelPoint = (gwId) => {
+          if (!gwId || resumedPoints.has(gwId)) return;
+          resumedPoints.add(gwId);
+
+          if (isParallelSplit(gwId)) {
+            handleParallelSplit(gwId, null);
+            return;
+          }
+
+          if (!visitedFlow.has(gwId)) assignFlowNode(gwId);
+          sortFlowTargets(flowAdj.get(gwId) || []).forEach((t) => {
+            walkFlow(t, null, null);
+          });
+        };
+
+        /**
+         * Capture 6 — ne passer un Merge (→ SP OPS) que si toutes les entrées
+         * sont satisfaites (chaque prédécesseur déjà parcouru).
+         */
+        const tryResumeMerge = (mergeId) => {
+          if (!mergeId || resumedPoints.has(mergeId)) return;
+          if (!mergeInputsSatisfied(mergeId)) return;
+          resumeParallelPoint(mergeId);
+        };
+
+        /** Split // : compter N sorties, parcourir N chemins jusqu'à Merge ou End. */
+        const handleParallelSplit = (splitId, stopAt) => {
+          if (!visitedFlow.has(splitId)) assignFlowNode(splitId);
+          const outs = sortFlowTargets(flowAdj.get(splitId) || []);
+          // N = nombre de flèches sortantes
+          const resumePts = [];
+          outs.forEach((t) => {
+            walkFlow(t, stopAt, { untilMerge: true, resumePts, splitOutCount: outs.length });
+          });
+          // N chemins clos → tenter reprise de chaque parallel GW atteint
+          sortFlowTargets(resumePts).forEach((id) => {
+            if (isParallelMerge(id)) {
+              // Merge : seulement si toutes les flèches entrantes sont OK
+              tryResumeMerge(id);
+            } else {
+              // Split imbriqué (out>1, in=1) ou pass-through → reprendre
+              resumeParallelPoint(id);
+            }
+          });
+        };
+
+        /**
+         * @param {string} nodeId
+         * @param {Set<string>|null} stopAt
+         * @param {{ untilMerge: boolean, resumePts: string[], splitOutCount?: number }|null} ctx
+         */
+        const walkFlow = (nodeId, stopAt, ctx) => {
+          if (!nodeId || visitedFlow.has(nodeId)) return;
+          if (stopAt && stopAt.has(nodeId)) return;
+
+          // Sur une branche de Split : End Event = fin de ce chemin (compte pour N)
+          if (ctx && ctx.untilMerge && isEndEvent(nodeId)) {
+            assignFlowNode(nodeId);
+            return;
+          }
+
+          // Sur une branche de Split : parallel GW = flèche rentrante (ou split imbriqué)
+          // → fin de ce chemin, retour aux autres sorties (Captures 4–5)
+          if (ctx && ctx.untilMerge && isParallelGateway(nodeId)) {
+            pushUnique(ctx.resumePts, nodeId);
+            return;
+          }
+
+          // Split // hors branche
+          if (isParallelSplit(nodeId)) {
+            handleParallelSplit(nodeId, stopAt);
+            return;
+          }
+
+          if (isParallelGateway(nodeId)) {
+            if (isParallelMerge(nodeId)) {
+              tryResumeMerge(nodeId);
+              return;
+            }
+            assignFlowNode(nodeId);
+            sortFlowTargets(flowAdj.get(nodeId) || []).forEach((t) => {
+              walkFlow(t, stopAt, ctx);
+            });
+            return;
+          }
+
+          // XOR / OR (autorisés entre Split et Merge)
+          if (isDecisionSplit(nodeId)) {
+            assignFlowNode(nodeId);
+            const hardStops = new Set(stopAt || []);
+            if (ctx && ctx.resumePts) ctx.resumePts.forEach((j) => hardStops.add(j));
+            const mergeId = findMatchingDecisionMerge(nodeId, hardStops);
+            const branchStop = new Set(hardStops);
+            if (mergeId) branchStop.add(mergeId);
+            sortFlowTargets(flowAdj.get(nodeId) || []).forEach((t) => {
+              walkFlow(t, branchStop, ctx);
+            });
+            if (mergeId) walkFlow(mergeId, stopAt, ctx);
+            return;
+          }
+
+          // Activité : assigner puis continuer le parcours sur la même branche
+          assignFlowNode(nodeId);
+          sortFlowTargets(flowAdj.get(nodeId) || []).forEach((t) => {
+            walkFlow(t, stopAt, ctx);
+          });
+        };
+
+        const seeds = startEvents.length > 0
+          ? startEvents
+          : [...flowAdj.keys()].filter((id) => inDeg(id) === 0);
+        seeds.forEach((s) => walkFlow(s, null, null));
+
+        // Balayage restant + re-tentative des merges // en attente (2ᵉ flèche entrante)
+        let guard = 0;
+        while (guard++ < 50) {
+          let progressed = false;
+          parallelGatewayIds.forEach((id) => {
+            if (resumedPoints.has(id)) return;
+            if (!isParallelMerge(id)) return;
+            if (!mergeInputsSatisfied(id)) return;
+            // Au moins un prédécesseur déjà vu (sinon merge hors graphe atteint)
+            if (!parallelPredIds(id).some((p) => visitedFlow.has(p))) return;
+            tryResumeMerge(id);
+            progressed = true;
+          });
+          flowAdj.forEach((_, id) => {
+            if (!visitedFlow.has(id) && !isParallelGateway(id)) {
+              walkFlow(id, null, null);
+              if (visitedFlow.has(id)) progressed = true;
+            }
+          });
+          if (!progressed) break;
+        }
+        flowAdj.forEach((_, id) => {
+          if (!visitedFlow.has(id)) walkFlow(id, null, null);
+        });
+        reverseAdj.forEach((_, id) => {
+          if (!visitedFlow.has(id)) walkFlow(id, null, null);
+        });
+
+        // 5. Extract Tasks & Activities with deep metadata
+        const activities = [];
+        const callActivities = [];
+        const poolName = processIdToPool.get(procId) || '';
+
+        const allNodes = procEl.getElementsByTagName('*');
+        let xmlOrderCounter = 1;
+
+        for (let i = 0; i < allNodes.length; i++) {
+          const el = allNodes[i];
+          
+          if (el.prefix === 'zeebe' || el.prefix === 'camunda' || el.prefix === 'modeler') continue;
+          let isExt = false;
+          let pNode = el.parentElement;
+          while (pNode && pNode !== procEl && pNode.nodeType === 1) {
+            const pLn = (pNode.localName || '').toLowerCase();
+            if (pLn === 'extensionelements' || pLn === 'extension_elements') {
+              isExt = true;
+              break;
+            }
+            pNode = pNode.parentElement;
+          }
+          if (isExt) continue;
+
+          const rawLocalName = (el.localName || '').toLowerCase();
+
+          if (['usertask', 'servicetask', 'manualtask', 'scripttask', 'sendtask', 'receivetask', 'businessruletask', 'task', 'callactivity', 'subprocess'].includes(rawLocalName)) {
+            const localName = window.detectBpmnElementType(el, rawLocalName);
+            const actId = el.getAttribute('id') || `act_${activities.length + 1}`;
+            const actName = el.getAttribute('name') || actId;
+
+            // Acteur : priorité aux codes couleur BPMNDI (Bleu→DCI, Vert→CDD, Violet→OPS),
+            // puis Lane / Pool classiques en fallback.
+            const shapeInfo = shapeMap.get(actId);
+            const colorActor = (shapeInfo && shapeInfo.actorFromColor) || '';
+            const rawLaneName = nodeToLane.get(actId) || '';
+            let entity = '';
+            if (colorActor) {
+              entity = colorActor;
+            } else if (rawLaneName) {
+              entity = rawLaneName.replace(/^Lane\s*:\s*/i, '').trim();
+            } else if (poolName) {
+              entity = poolName.replace(/^Pool\s*:\s*/i, '').trim();
+            } else {
+              entity = '';
+            }
+
+            let userGroup = '';
+            let candidateGroupsRaw = '';
+            let candidateGroupsList = [];
+            let userGroupWarning = false;
+
+            if (localName === 'usertask') {
+              userGroup = el.getAttribute('camunda:candidateGroups') || el.getAttribute('candidateGroups') || '';
+              if (!userGroup) {
+                const assignDef = el.querySelector('assignmentDefinition, zeebe\\:assignmentDefinition');
+                if (assignDef) {
+                  userGroup = assignDef.getAttribute('candidateGroups') || assignDef.getAttribute('candidateUsers') || '';
+                }
+              }
+              if (!userGroup) {
+                userGroup = el.getAttribute('camunda:candidateUsers') || el.getAttribute('candidateUsers') || '';
+              }
+              if (!userGroup) {
+                const assignee = el.getAttribute('camunda:assignee') || el.getAttribute('assignee') || '';
+                if (assignee) userGroup = `Assigné: ${assignee}`;
+              }
+              candidateGroupsRaw = userGroup || '';
+              candidateGroupsList = (typeof window.parsePmgCandidateGroups === 'function')
+                ? window.parsePmgCandidateGroups(candidateGroupsRaw)
+                : [];
+              if (userGroup && typeof window.cleanPmgUserGroupName === 'function') {
+                userGroup = window.cleanPmgUserGroupName(userGroup);
+              }
+              if (!userGroup) {
+                userGroupWarning = true;
+              }
+            }
+
+            let realizationMode = 'Manuelle';
+            if (localName === 'callactivity' || localName === 'subprocess') {
+              realizationMode = 'Call Activity';
+            } else if (['servicetask', 'scripttask', 'businessruletask', 'sendtask'].includes(localName)) {
+              realizationMode = 'Automatique';
+            } else if (localName === 'usertask' || localName === 'manualtask') {
+              realizationMode = 'Manuelle';
+            }
+
+            const gatewayConditions = targetToGatewayConditions.get(actId) || [];
+            const precedingActivityNames = targetToPrecedingActivities.get(actId) || [];
+            const applicableCase = targetToCondition.get(actId)
+              || window.buildPmgApplicableCaseLabel(gatewayConditions, precedingActivityNames)
+              || '';
+            const taskDocEl = el.querySelector(':scope > documentation, :scope > bpmn\\:documentation');
+            const comment = taskDocEl ? taskDocEl.textContent.trim() : '';
+            const { inputs, outputs } = extractIoForNode(el);
+
+            let calledElement = '';
+            if (localName === 'callactivity') {
+              calledElement = el.getAttribute('calledElement') || '';
+              const zeebeCalled = el.querySelector('calledElement, zeebe\\:calledElement');
+              if (zeebeCalled && !calledElement) {
+                calledElement = zeebeCalled.getAttribute('processId') || '';
+              }
+              if (calledElement) {
+                allCalledElements.add(calledElement);
+                if (!callersMap.has(calledElement)) {
+                  callersMap.set(calledElement, []);
+                }
+                callersMap.get(calledElement).push({
+                  callerProcId: procId,
+                  callerProcName: procName,
+                  callActId: actId,
+                  callActName: actName,
+                  fileName: entry.fileName
+                });
+                callActivities.push({ actId, actName, calledElement });
+              }
+            }
+
+            let embeddedParentId = '';
+            let parentEl = el.parentElement;
+            while (parentEl && parentEl !== procEl) {
+              const pName = (parentEl.localName || '').toLowerCase();
+              if (pName === 'subprocess' || pName === 'sub-process') {
+                embeddedParentId = parentEl.getAttribute('id') || '';
+                break;
+              }
+              parentEl = parentEl.parentElement;
+            }
+
+            const bounds = shapeMap.get(actId) || { x: 0, y: 0, width: 0, height: 0 };
+            const nodeFlowRank = flowRank.get(actId) != null ? flowRank.get(actId) : (currentRank + xmlOrderCounter);
+
+            activities.push({
+              id: actId,
+              name: actName,
+              type: localName,
+              typeLabel: TYPE_LABELS[localName] || localName,
+              entity,
+              entityFromColor: !!colorActor,
+              userGroup,
+              candidateGroupsRaw,
+              candidateGroupsList,
+              userGroupWarning,
+              inputs,
+              outputs,
+              realizationMode,
+              applicableCase,
+              gatewayConditions,
+              precedingActivityNames,
+              precedingActivityName: precedingActivityNames[0] || '',
+              comment,
+              calledElement,
+              embeddedParentId,
+              processId: procId,
+              fileName: entry.fileName,
+              xmlOrder: xmlOrderCounter++,
+              flowOrder: nodeFlowRank,
+              diagramX: bounds.x,
+              diagramY: bounds.y,
+              diagramWidth: bounds.width,
+              diagramHeight: bounds.height
+            });
+          }
+        }
+
+        processCatalog.set(procId, {
+          id: procId,
+          name: procName,
+          fileName: entry.fileName,
+          isExecutable,
+          exporter,
+          exporterVersion,
+          executionPlatform,
+          executionPlatformVersion,
+          platformVersion: platformVersionLabel,
+          versionTag,
+          description: procDoc,
+          activities,
+          callActivities,
+          poolName
+        });
+      });
+    } catch (e) {
+      console.error(`Erreur d'analyse BPMN pour ${entry.fileName}:`, e);
+    }
+  });
+
+  if (processCatalog.size === 0) {
+    throw new Error("Aucun processus BPMN valide trouvé dans les fichiers importés.");
+  }
+
+  // 6. Identify Root (Parent) Processes (P1, P2, P3...)
+  let detectedRoots = [];
+  for (const [procId, procData] of processCatalog.entries()) {
+    if (!allCalledElements.has(procId)) {
+      detectedRoots.push(procData);
+    }
+  }
+  if (detectedRoots.length === 0) {
+    detectedRoots = Array.from(processCatalog.values());
+  }
+
+  // Support explicit user selection of parents
+  let effectiveRoots = detectedRoots;
+  if (window.pmgExplicitParents && window.pmgExplicitParents.size > 0) {
+    const chosen = [];
+    window.pmgExplicitParents.forEach(pId => {
+      if (processCatalog.has(pId)) chosen.push(processCatalog.get(pId));
+    });
+    if (chosen.length > 0) effectiveRoots = chosen;
+  }
+
+  // 7. Detect Shared Subprocesses (called by >=2 callers or multiple parents)
+  const sharedSubprocessesList = [];
+  for (const [procId, procData] of processCatalog.entries()) {
+    const callers = callersMap.get(procId) || [];
+    const distinctCallerProcIds = new Set(callers.map(c => c.callerProcId));
+    if (callers.length >= 2 || distinctCallerProcIds.size >= 2) {
+      procData.isShared = true;
+      procData.callers = callers;
+      procData.sharedParentNames = Array.from(new Set(callers.map(c => c.callerProcName || c.callerProcId)));
+      sharedSubprocessesList.push({
+        processId: procId,
+        processName: procData.name,
+        callerCount: callers.length,
+        distinctParentCount: distinctCallerProcIds.size,
+        callers: callers,
+        sharedParentNames: procData.sharedParentNames
+      });
+    } else {
+      procData.isShared = false;
+      procData.callers = callers;
+      procData.sharedParentNames = callers.map(c => c.callerProcName || c.callerProcId);
+    }
+  }
+
+  // 8. Recursive Tree Construction across ALL Effective Root Parents
+  const structuredActivities = [];
+  const resolvedSubprocesses = new Set();
+  const missingSubprocesses = [];
+
+  effectiveRoots.forEach(rootProc => {
+    function traverseProcess(procId, currentLevel, parentNodeId, branchPath, rootParent, inheritedEntity, inheritedFromColor) {
+      const proc = processCatalog.get(procId);
+      if (!proc) {
+        missingSubprocesses.push({ calledElement: procId, calledBy: parentNodeId });
+        return;
+      }
+
+      resolvedSubprocesses.add(procId);
+
+      proc.activities.forEach(act => {
+        const uniqueHierarchicalId = `${rootParent.id}_${procId}_${act.id}`;
+        const effectiveParentId = act.embeddedParentId 
+          ? `${rootParent.id}_${procId}_${act.embeddedParentId}` 
+          : (parentNodeId || (currentLevel > 1 ? parentNodeId : ''));
+        const effectiveLevel = act.embeddedParentId ? currentLevel + 1 : currentLevel;
+
+        let isMissingTarget = false;
+        if (act.type === 'callactivity' && act.calledElement) {
+          if (!processCatalog.has(act.calledElement)) {
+            isMissingTarget = true;
+            missingSubprocesses.push({ calledElement: act.calledElement, calledBy: act.name });
+          }
+        }
+
+        const isProcShared = !!proc.isShared;
+        const sharedParentNames = proc.sharedParentNames || (rootParent.name ? [rootParent.name] : []);
+
+        let finalEntity = act.entity || '';
+        let isInheritedEntity = false;
+        let entityFromColor = !!act.entityFromColor;
+        let inheritedColorFromParent = false;
+        // Héritage depuis le Call Activity parent (acteur DCI/CDD/OPS via code couleur)
+        if (!finalEntity && inheritedEntity) {
+          finalEntity = inheritedEntity;
+          isInheritedEntity = true;
+          entityFromColor = false; // pas peint localement : transmis par le parent
+          inheritedColorFromParent = !!inheritedFromColor;
+        }
+
+        const activityRecord = {
+          ...act,
+          id: act.id,
+          entity: finalEntity,
+          entityFromColor: entityFromColor,
+          isInheritedEntity: isInheritedEntity,
+          inheritedColorFromParent: inheritedColorFromParent,
+          uniqueId: uniqueHierarchicalId,
+          parentId: effectiveParentId,
+          level: effectiveLevel,
+          rootParentId: rootParent.id,
+          rootParentName: rootParent.name,
+          parentProcessId: procId,
+          parentProcessName: proc.name,
+          targetMissing: isMissingTarget,
+          isSharedSubprocess: isProcShared,
+          sharedParentNames: sharedParentNames,
+          callers: proc.callers || [],
+          xmlOrder: act.xmlOrder,
+          flowOrder: act.flowOrder,
+          diagramX: act.diagramX,
+          diagramY: act.diagramY
+        };
+
+        structuredActivities.push(activityRecord);
+
+        if (act.type === 'callactivity' && act.calledElement) {
+          const childProcId = act.calledElement;
+          const nextBranch = branchPath + '->' + childProcId;
+          if (!branchPath.includes(childProcId) && processCatalog.has(childProcId)) {
+            const nextInheritedEntity = act.entity || inheritedEntity || '';
+            const nextInheritedFromColor = act.entity
+              ? !!act.entityFromColor
+              : !!inheritedFromColor;
+            traverseProcess(childProcId, currentLevel + 1, uniqueHierarchicalId, nextBranch, rootParent, nextInheritedEntity, nextInheritedFromColor);
+          }
+        }
+      });
+    }
+
+    traverseProcess(rootProc.id, 1, '', rootProc.id, rootProc, '', false);
+  });
+
+  // Append any unresolved unlinked process at level 1
+  for (const [procId, procData] of processCatalog.entries()) {
+    if (!resolvedSubprocesses.has(procId) && !effectiveRoots.some(r => r.id === procId)) {
+      procData.activities.forEach(act => {
+        structuredActivities.push({
+          ...act,
+          id: act.id,
+          uniqueId: `orphan_${procId}_${act.id}`,
+          parentId: '',
+          level: 1,
+          rootParentId: procId,
+          rootParentName: procData.name,
+          parentProcessId: procId,
+          parentProcessName: procData.name,
+          targetMissing: false,
+          isSharedSubprocess: false,
+          sharedParentNames: [procData.name],
+          callers: [],
+          xmlOrder: act.xmlOrder,
+          flowOrder: act.flowOrder,
+          diagramX: act.diagramX,
+          diagramY: act.diagramY
+        });
+      });
+    }
+  }
+
+  // Remap flowOrder en DFS arbre : parent → descendants → frère suivant.
+  // Les FO des process appelés (souvent 1,2,3…) ne doivent pas s'intercaler
+  // avant/entre les frères du process père (ex. SP OPS entre CSG et Qualité).
+  if (typeof window.buildPmgActivityForest === 'function' && structuredActivities.length) {
+    const { roots } = window.buildPmgActivityForest(structuredActivities);
+    const byUid = new Map(structuredActivities.map((a) => [a.uniqueId || a.id, a]));
+    let hierRank = 1;
+    const remapDfs = (nodes) => {
+      const sorted = [...(nodes || [])].sort((a, b) => {
+        if (a.rootParentId && b.rootParentId && a.rootParentId !== b.rootParentId) {
+          return String(a.rootParentId).localeCompare(String(b.rootParentId));
+        }
+        const foA = a.flowOrder != null ? a.flowOrder : 9999;
+        const foB = b.flowOrder != null ? b.flowOrder : 9999;
+        if (foA !== foB) return foA - foB;
+        return (a.xmlOrder || 0) - (b.xmlOrder || 0);
+      });
+      sorted.forEach((node) => {
+        const key = node.uniqueId || node.id;
+        const src = byUid.get(key);
+        if (src) src.flowOrder = hierRank;
+        node.flowOrder = hierRank;
+        hierRank++;
+        if (node.children && node.children.length) remapDfs(node.children);
+      });
+    };
+    remapDfs(roots);
+  }
+
+  return {
+    rootProcess: effectiveRoots[0] || null,
+    rootProcesses: effectiveRoots,
+    allDetectedRoots: detectedRoots,
+    processCatalog,
+    structuredActivities,
+    sharedSubprocesses: sharedSubprocessesList,
+    resolvedSubprocesses: Array.from(resolvedSubprocesses),
+    missingSubprocesses,
+    parsedFilesCount: parsedFiles.length,
+    parsedFileNames: parsedFiles
+  };
+};
+
+2. Appel depuis handlePmgOneShotBpmnFiles - js/pmg.js
+window.handlePmgOneShotBpmnFiles = function(files) {
+  if (!files || files.length === 0) return;
+
+  const fileList = Array.from(files);
+  const validFiles = fileList.filter(f => {
+    if (window.validateFileSize && !window.validateFileSize(f)) return false;
+    const n = f.name.toLowerCase();
+    return n.endsWith('.bpmn') || n.endsWith('.xml');
+  });
+
+  if (validFiles.length === 0) {
+    alert("Veuillez importer des fichiers BPMN valides (.bpmn ou .xml).");
+    return;
+  }
+
+  const uploadTitle = document.getElementById('uploadTitlePmgOneShot');
+  const uploadSub = document.getElementById('uploadSubPmgOneShot');
+  if (uploadTitle) uploadTitle.textContent = `Chargement & Analyse de ${validFiles.length} fichier(s) BPMN...`;
+  if (uploadSub) uploadSub.textContent = `Traitement des dépendances et extraction multi-processus en cours...`;
+
+  const filePromises = validFiles.map(file => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = e => resolve({ fileName: file.name, content: e.target.result });
+      reader.onerror = err => reject(err);
+      reader.readAsText(file);
+    });
+  });
+
+  Promise.all(filePromises)
+    .then(fileEntries => {
+      window.pmgCurrentFileEntries = fileEntries;
+      const batchResult = window.parseBpmnBatchForPmg(fileEntries);
+      window.populatePmgAllStepsFromBpmnBatch(batchResult);
+      if (uploadTitle) uploadTitle.textContent = `✅ ${validFiles.length} fichier(s) BPMN importé(s) avec succès !`;
+      const rootNames = batchResult.rootProcesses.map((r, i) => `P${i + 1}: ${r.name}`).join(', ');
+      if (uploadSub) uploadSub.textContent = `${batchResult.rootProcesses.length} processus parent(s) racine(s) (${rootNames}) — ${batchResult.structuredActivities.length} activités extraites`;
+    })
+    .catch(err => {
+      console.error("Erreur lors de l'import BPMN One-Shot :", err);
+      alert("Erreur lors de l'analyse des fichiers BPMN : " + (err.message || err));
+      if (uploadTitle) uploadTitle.textContent = "Glissez-déposez ici vos fichiers BPMN (Parent + Sous-processus)";
+    });
+};
+
+3. Bloc HTML du menu Comparateur Versions - index.html
+<!-- Groupe Comparateur de Versions BPMN -->
+        <div class="menu-group" id="group-diff">
+          <button id="btn-mod-diff" class="menu-header" onclick="switchModule('diff')">
+            <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none"
+              stroke-linecap="round" stroke-linejoin="round">
+              <path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5" />
+            </svg>
+            <span>Comparateur Versions</span>
+          </button>
+        </div>
+
+4. Conteneur HTML cible - index.html
+<div class="panel" id="panel-diff">
+
+5. JavaScript qui ouvre le comparateur - js/app.js
+Branche diff dans switchModule :
+  } else if (moduleName === 'diff') {
+    switchTab('diff');
+    if (typeof initDiffModule === 'function') {
+      initDiffModule();
+    }
+
+Activation du panneau panel-diff dans switchTab :
+    const panel = document.getElementById('panel-'+name);
+    if(panel) panel.classList.add('active');
+
+    // Gérer l'état actif du menu latéral pour les modules autonomes
+
+Correspondance du bouton lateral btn-mod-diff :
+    const singleMenuMap = {
+      'guide': 'btn-mod-guide',
+      'diff': 'btn-mod-diff',
+      'test-gen': 'btn-mod-tests',
+      'academy': 'btn-mod-academy',
+      'data-catalog': 'btn-mod-data-catalog'
+    };
+    Object.keys(singleMenuMap).forEach(key => {
+      const btnId = singleMenuMap[key];
+      const btn = document.getElementById(btnId);
+      if (btn) {
+        btn.classList.toggle('active', name === key);
+      }
+    });
+
+    // Mise à jour dynamique du titre dans l'en-tête principal
