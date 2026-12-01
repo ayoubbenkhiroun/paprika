@@ -1,0 +1,142 @@
+FICHE D’IDENTITÉ DES PROCESSUS — SYNTHÈSE DES MODIFICATIONS
+
+Objectif
+--------
+Adapter le module existant de fiche d’identité des processus à la spécification révisée et au tableau Confluence, sans recréer le module.
+
+Champs de la fiche
+------------------
+La fiche affiche exactement 14 attributs, dans l’ordre demandé :
+LP, LP_Processus, Type de processus, Réutilisable ?, Objectif du processus,
+Resp. du processus, Historique des versions, Prérequis d’instanciation (inputs),
+Paramètres de sortie (les outputs), Liste des intervenants, Processus pères,
+Processus fils, ST tiers et Diagramme en production.
+
+Les types de processus et la réutilisabilité utilisent des listes de choix.
+Les champs modifiables distinguent les valeurs extraites, déduites, à compléter
+et modifiées manuellement. Les utilisateurs peuvent restaurer la valeur
+d’origine et les indicateurs sont recalculés après modification.
+
+Règles d’extraction et de relations
+-----------------------------------
+- Les métadonnées métier sont extraites avec leur provenance; les valeurs
+  contradictoires sont signalées comme conflits à valider.
+- Le type « Processus Principal » n’est pas inféré du seul fait qu’aucun parent
+  n’a été importé. Un sous-processus identifié reste une proposition à valider.
+- La réutilisabilité est proposée uniquement pour un processus appelé par
+  plusieurs processus du lot.
+- Les intervenants BPMN ne sont pas confondus avec le responsable métier.
+  Les utilisateurs et groupes affectés sont présentés sans préfixes artificiels.
+- Les inputs affichés fusionnent les métadonnées métier, les prérequis du
+  contrat BPMN statique et tous les targets des Input Mappings. Les outputs
+  fusionnent les métadonnées métier, les outputs déclarés par le processus et
+  tous les targets des Output Mappings. Les doublons exacts sont supprimés sans
+  modifier la casse.
+- Les Input Mappings et Output Mappings sont inventoriés à partir des éléments
+  `ioMapping` et de leurs enfants directs, indépendamment du préfixe XML. Les
+  targets sont préremplis dans les champs de la fiche dès l’import. Les valeurs
+  issues de mappings sont marquées « Déduit — à valider »; les métadonnées
+  explicites seules gardent le statut « Extrait automatiquement ». Les conflits
+  de métadonnées et leur provenance sont conservés.
+- Les mappings des Call Activities sont lus dans le processus père, même si
+  le BPMN appelé n’est pas importé. L’activité, sa source, son target, sa portée,
+  le processus propriétaire et les options de propagation sont affichés.
+- Les mappings associés aux tâches imbriquées et aux événements sont également
+  inventoriés. Les expressions FEEL sont affichées comme texte et jamais
+  exécutées.
+- Les relations père/fils affichées sont directes. Les références manquantes,
+  ambiguës ou dynamiques sont explicitées; les expressions ne sont pas exécutées.
+- Les systèmes tiers ne sont pas déduits de tout Service Task. Une configuration
+  de correspondance par code permet de les associer à des job types, connecteurs
+  ou références.
+- Les URL de diagramme sont acceptées uniquement depuis des métadonnées
+  explicites et sont limitées aux URL HTTP(S) sûres.
+- Les valeurs techniques sensibles sont masquées dans les détails et l’export.
+
+Interface et export
+-------------------
+Le tableau de bord distingue les occurrences et targets distincts des mappings,
+les valeurs présentes dans la fiche et les variables distinctes restant à
+valider. Les compteurs suivent les ajouts, suppressions et restaurations. Le
+panneau inférieur « Détails techniques BPMN » a été retiré de l’interface;
+l’extraction BPMN et les données utilisées pour remplir la fiche restent
+inchangées.
+
+Les tags de la fiche restent modifiables. « Restaurer » rétablit la liste
+complète capturée à l’import; les changements de processus ne recréent pas les
+valeurs supprimées.
+
+« Exporter la fiche » ouvre une modale avec Word (.docx) et HTML (.html), Word
+étant sélectionné par défaut. Les exports reprennent directement les lignes
+actuelles du ou des processus sélectionnés, sans réextraire le BPMN. La vue
+globale exporte tous les processus; une sélection individuelle exporte une
+seule fiche. Les suppressions et modifications sont respectées.
+
+Word conserve son générateur et sa structure existants; un export global place
+une fiche complète par processus. HTML est un document autonome, sans ressource
+externe, présentant les 14 attributs en colonnes, avec tags colorés, liens HTTP(S)
+validés, en-têtes fixes et défilement horizontal. La génération Word et HTML
+reste locale dans le renderer. L’export PDF de cette fiche a été retiré; les
+protections Electron existantes restent activées.
+
+Fichiers concernés
+------------------
+- js/process_identity.js : extraction BPMN, fiches, relations, édition,
+  métriques, modale et export multiformat.
+- main.js : nettoyage de l’enregistrement IPC et de la configuration preload
+  exclusivement liés à l’export PDF.
+- package.json : retrait du preload désormais inutilisé de la liste de fichiers
+  packagés.
+- css/process_identity.css et index.html : styles de la modale et cache-busting.
+- tests/process_identity.test.js : tests d’export Word et HTML et multi-processus;
+  les tests propres au PDF ont été retirés.
+- js/app.js et js/pmg.js : changements antérieurs d’intégration; non modifiés
+  pour l’évolution actuelle des exports.
+- js/pmg.js : option d’isolation des parents utilisée par le module sans
+  modifier le comportement PMG par défaut.
+- tests/process_identity.test.js : tests des champs, relations, règles
+  d’extraction, configuration des systèmes tiers et export Word.
+
+Validation effectuée
+--------------------
+- Tests ciblés Node.js après retrait du PDF : 16 réussis sur 16.
+- Vérification de syntaxe JavaScript et git diff --check : réussies.
+- Test de positionnement dans le navigateur local : centre exact à deux tailles
+  de fenêtre (1295 × 756 et 1024 × 700), après défilement; position CSS `fixed`.
+- Le défaut de silence identifié dans le renderer était l’affichage des erreurs
+  uniquement dans `#processIdentityMessage`, derrière la modale ouverte. Le
+  message est maintenant visible dans la modale. La branche de format, le pont
+  preload et l’IPC sont câblés dans le code; les nouveaux logs permettront de
+  distinguer l’absence du pont, le rejet IPC, la génération et l’écriture.
+- L’erreur `Demande d’export PDF non autorisée` provenait du garde IPC. La
+  comparaison stricte des chaînes d’URL a été remplacée par une comparaison du
+  chemin local canonique, tout en conservant les contrôles d’émetteur et de
+  frame principal. Le test couvre un fragment et une query valides ainsi que le
+  rejet d’un autre fichier local. Le message générique ne permettait pas de
+  savoir lequel de ces contrôles échouait dans l’application; les tests
+  vérifient désormais les refus distincts pour l’émetteur, le frame, l’URL et
+  une fenêtre détruite. Il faut relancer l’application et reproduire l’export
+  pour obtenir le nom du contrôle réellement en échec.
+- Cause du problème initial : le champ « Prérequis » était alimenté uniquement
+  par `getProcessContract().requiredInputs`, qui filtre les variables consommées
+  sans production locale. L’inventaire des targets de mappings ne préremplissait
+  pas les champs de la fiche.
+- Sur `Préparation de données -DFT-V.bpmn`, l’analyse a détecté 33 occurrences
+  d’Input Mappings (32 targets distincts) et 34 occurrences d’Output Mappings
+  (33 targets distincts), en conservant les répétitions dans les détails.
+- Les tests vérifient le préremplissage, la déduplication exacte, la casse,
+  les conflits de métadonnées, la suppression/restauration, les métriques,
+  les noms de fichier Word/HTML, la structure HTML, l’échappement des valeurs
+  et l’export multi-processus.
+- L’export PDF et son IPC ont été supprimés à la demande; le preload ne servait
+  qu’à cette fonctionnalité et a donc été supprimé. Les autres mentions PDF du
+  dépôt appartiennent à d’autres modules et n’ont pas été modifiées.
+
+Limites connues
+---------------
+La configuration des systèmes tiers est exposée par code et ne possède pas
+d’écran de configuration. Les targets des mappings sont intégrés aux champs,
+mais leur pertinence métier reste à valider par le PPO. L’analyse statique ne
+peut pas déterminer les
+variables propagées dynamiquement lorsque les options `propagateAll*Variables`
+sont activées, ni le contrat des processus fils non importés.

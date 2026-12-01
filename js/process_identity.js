@@ -10,6 +10,7 @@
     { key: 'owner', label: 'Resp. du processus', kind: 'tags', metadata: ['owner', 'responsable', 'process_owner', 'responsable_processus', 'resp_du_processus', 'responsable_du_processus'] },
     { key: 'history', label: 'Historique des versions', kind: 'multiline', metadata: ['version_history', 'historique_versions', 'historique_des_versions'] },
     { key: 'prerequisites', label: 'Prérequis d’instanciation (inputs)', kind: 'tags', metadata: ['instance_prerequisites', 'instantiation_inputs', 'inputs', 'prerequisites', 'installation_prerequisites', 'prerequis_instanciation', 'prerequis_d_instanciation', 'prerequis_installation'] },
+    { key: 'outputs', label: 'Paramètres de sortie (les outputs)', kind: 'tags', metadata: ['outputs', 'output_parameters', 'outputparameters', 'process_outputs', 'parameters_sortie'] },
     { key: 'participants', label: 'Liste des intervenants', kind: 'tags', metadata: ['participants', 'intervenants', 'process_participants', 'liste_des_intervenants'] },
     { key: 'parents', label: 'Processus pères', kind: 'tags', metadata: [] },
     { key: 'children', label: 'Processus fils', kind: 'tags', metadata: [] },
@@ -17,6 +18,7 @@
     { key: 'productionDiagram', label: 'Diagramme en production', kind: 'url', metadata: ['production_diagram', 'production_diagram_url', 'diagramme_en_production', 'url_diagramme_production', 'lien_diagramme_production', 'diagramme_production'] }
   ];
   const SENSITIVE_KEY_PATTERN = /password|passwd|secret|token|credential|authorization|auth|api.?key|access.?key|client.?id/i;
+  const ZEEBE_NAMESPACE = 'http://camunda.org/schema/zeebe/1.0';
   const THIRD_PARTY_MAPPING_CATEGORIES = ['jobTypes', 'connectors', 'references'];
   let thirdPartySystemMappings = { jobTypes: {}, connectors: {}, references: {} };
 
@@ -35,6 +37,7 @@
     selectedKey: '__all__',
     errors: [],
     busy: false,
+    exportBusy: false,
     generation: 0,
     initialized: false
   };
@@ -125,7 +128,7 @@
 
   function redactInlineSecrets(value) {
     return String(value || '').replace(
-      /(password|passwd|secret|token|credential|authorization|api[_-]?key)(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      /(password|passwd|secret|token|credential|authorization|auth(?:entication)?[_-]?(?:token|id|key|credential)?|api[_-]?key|access[_-]?key|client[_-]?id)(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
       '$1$2[masqué]'
     ).replace(/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[masqué]@');
   }
@@ -147,6 +150,7 @@
       key: definition.key,
       label: definition.label,
       kind: definition.kind,
+      options: definition.options || [],
       value: normalized,
       originalValue: Array.isArray(normalized) ? normalized.slice() : normalized,
       source: source || 'Aucune information trouvée dans le BPMN importé.',
@@ -159,6 +163,12 @@
     return Array.isArray(cell.value)
       ? cell.value.length > 0
       : String(cell.value || '').trim().length > 0;
+  }
+
+  function isIdentityFieldIncomplete(row) {
+    return row.status === 'À compléter'
+      || row.status === 'Déduit — à valider'
+      || !hasCellValue(row);
   }
 
   function setCellValue(cell, value) {
@@ -232,14 +242,22 @@
   }
 
   function metadataValuesForField(metadata, definition) {
-    const keys = definition.metadata.map(normalizeKey).concat(`doc_${definition.key}`);
+    const keys = metadataKeys(definition);
     return uniqueExact(keys.flatMap(key => metadata.allValues && metadata.allValues.get(key) || []));
   }
 
   function metadataSourceForField(metadata, definition) {
-    const keys = definition.metadata.map(normalizeKey).concat(`doc_${definition.key}`);
+    const keys = metadataKeys(definition);
     const sources = unique(keys.flatMap(key => metadata.sources && metadata.sources.get(key) || []));
     return sources.join('; ');
+  }
+
+  function metadataKeys(definition) {
+    return uniqueExact([
+      ...definition.metadata.map(normalizeKey),
+      normalizeKey(definition.label),
+      `doc_${definition.key}`
+    ]);
   }
 
   function normalizeProcessType(value) {
@@ -369,11 +387,31 @@
     const nodeNames = direction === 'input'
       ? new Set(['input', 'in', 'inputparameter'])
       : new Set(['output', 'out', 'outputparameter']);
-    return scopedDescendants(activityEl).filter(node => nodeNames.has(localName(node))).map(node => ({
+    const mappings = directChildren(activityEl, 'extensionelements')
+      .flatMap(extension => directChildren(extension, 'iomapping'))
+      .filter(node => !node.namespaceURI || node.namespaceURI === ZEEBE_NAMESPACE)
+      .flatMap(container => children(container).filter(node => nodeNames.has(localName(node))));
+    return mappings.map(node => ({
       source: getAttr(node, ['source', 'sourceExpression']) || textOf(node),
       target: getAttr(node, ['target', 'name']),
       type: localName(node)
     })).filter(mapping => mapping.source || mapping.target);
+  }
+
+  function hasZeebeIoMappings(element) {
+    return directChildren(element, 'extensionelements').some(extension =>
+      directChildren(extension, 'iomapping').some(node =>
+        !node.namespaceURI || node.namespaceURI === ZEEBE_NAMESPACE
+      )
+    );
+  }
+
+  function mappingOwners(processEl) {
+    const owners = new Set([...TASK_TYPES, ...EVENT_TYPES]);
+    owners.add('boundaryevent');
+    return descendants(processEl).filter(element =>
+      owners.has(localName(element)) && hasZeebeIoMappings(element)
+    );
   }
 
   function activityDetails(activity, activityEl, processEl, processData) {
@@ -394,13 +432,38 @@
     const assignmentValues = assignedValues(activity, activityEl, processEl, processData);
     const inputs = (activity.inputs || []).map(String);
     const outputs = (activity.outputs || []).map(String);
-    const inputMappings = extractMappings(activityEl, 'input');
-    const outputMappings = extractMappings(activityEl, 'output');
+    const id = activity.id || getAttr(activityEl, 'id');
+    const name = activity.name || getAttr(activityEl, 'name') || id;
+    const type = activity.type || localName(activityEl);
+    const processId = processData.id || getAttr(processEl, 'id');
+    const calledElementId = activity.calledElement || getAttr(calledElement, ['processId']) || getAttr(activityEl, ['calledElement']);
+    const propagateAllParentVariables = String(getAttr(calledElement, 'propagateAllParentVariables')).toLowerCase() !== 'false';
+    const propagateAllChildVariables = String(getAttr(calledElement, 'propagateAllChildVariables')).toLowerCase() !== 'false';
+    const mapWithContext = mapping => ({
+      ...mapping,
+      activityId: id,
+      activityName: name,
+      activityType: type,
+      processId,
+      calledElement: calledElementId,
+      propagateAllParentVariables,
+      propagateAllChildVariables,
+      scope: type === 'callactivity'
+        ? mapping.type === 'input'
+          ? 'Processus père vers processus fils appelé'
+          : 'Processus fils appelé vers processus père'
+        : mapping.type === 'input'
+          ? 'Processus vers portée locale de l’activité'
+          : 'Portée locale de l’activité vers processus'
+    });
+    const inputMappings = extractMappings(activityEl, 'input').map(mapWithContext);
+    const outputMappings = extractMappings(activityEl, 'output').map(mapWithContext);
     const script = findDescendant(activityEl, 'script');
     return {
-      id: activity.id || getAttr(activityEl, 'id'),
-      name: activity.name || getAttr(activityEl, 'name') || activity.id,
-      type: activity.type || localName(activityEl),
+      id,
+      name,
+      type,
+      processId,
       documentation: directChildren(activityEl, 'documentation').map(textOf).filter(Boolean).join('\n'),
       groups: assignmentValues.groups,
       users: assignmentValues.users,
@@ -422,7 +485,9 @@
       inputMappings,
       outputMappings,
       script: script ? textOf(script) : '',
-      calledElement: activity.calledElement || getAttr(calledElement, ['processId']) || getAttr(activityEl, ['calledElement']),
+      calledElement: calledElementId,
+      propagateAllParentVariables,
+      propagateAllChildVariables,
       decisionId: getAttr(decision, ['decisionId']),
       connectorId: getAttr(activityEl, ['connectorId']) || getAttr(taskDefinition, ['type']),
       element: activityEl
@@ -485,6 +550,29 @@
     });
   }
 
+  function additionalConsumedVariables(processEl) {
+    const parser = root.BpmnZeebeParser;
+    if (!parser || typeof parser.extractFeelVariables !== 'function') return [];
+    const consumed = [];
+    const addExpression = value => {
+      if (value) consumed.push(...parser.extractFeelVariables(value));
+    };
+    scopedDescendants(processEl).forEach(node => {
+      const name = localName(node);
+      if (name === 'input' || name === 'in' || name === 'inputparameter') {
+        addExpression(getAttr(node, ['source', 'sourceExpression']) || textOf(node));
+      }
+      if (name === 'assignmentdefinition') {
+        ['candidateGroups', 'candidateUsers', 'assignee'].forEach(attribute => {
+          const value = getAttr(node, attribute);
+          if (/^\s*(?:=|\$\{)/.test(value)) addExpression(value);
+        });
+      }
+      if (name === 'subscription') addExpression(getAttr(node, ['correlationKey']));
+    });
+    return uniqueExact(consumed);
+  }
+
   function extractProcessProperties(processEl, processData) {
     const metadata = metadataValues(processEl);
     const definitions = processEl.ownerDocument && processEl.ownerDocument.documentElement;
@@ -495,12 +583,39 @@
       const activityEl = domActivities.get(activity.id) || null;
       return activityDetails(activity, activityEl, processEl, processData);
     });
+    const mappedActivityIds = new Set(activityDetailsList.map(activity => activity.id).filter(Boolean));
+    mappingOwners(processEl).forEach(activityEl => {
+      const id = getAttr(activityEl, 'id');
+      if (id && mappedActivityIds.has(id)) return;
+      const calledElement = findDescendant(activityEl, 'calledelement');
+      activityDetailsList.push(activityDetails({
+        id,
+        name: getAttr(activityEl, 'name') || id,
+        type: localName(activityEl),
+        calledElement: getAttr(calledElement, 'processId')
+      }, activityEl, processEl, processData));
+      if (id) mappedActivityIds.add(id);
+    });
     const contractProcess = processEl.cloneNode(true);
     scopedDescendants(contractProcess).filter(node => localName(node) === 'subprocess')
       .forEach(node => node.parentNode.removeChild(node));
     let contract = root.BpmnZeebeParser && typeof root.BpmnZeebeParser.getProcessContract === 'function'
       ? root.BpmnZeebeParser.getProcessContract(contractProcess)
       : null;
+    const extraConsumed = additionalConsumedVariables(contractProcess);
+    if (contract || extraConsumed.length) {
+      const producedVariables = uniqueExact(contract && contract.producedVariables || []);
+      const consumedVariables = uniqueExact([
+        ...(contract && contract.consumedVariables || []),
+        ...extraConsumed
+      ]);
+      contract = {
+        ...(contract || {}),
+        consumedVariables,
+        producedVariables,
+        requiredInputs: consumedVariables.filter(name => !producedVariables.includes(name))
+      };
+    }
     const rootAttributes = definitions ? {
       exporter: getAttr(definitions, 'exporter'),
       exporterVersion: getAttr(definitions, 'exporterVersion'),
@@ -519,9 +634,7 @@
     const outputVariables = [];
     activityDetailsList.forEach(activity => {
       activity.inputMappings.forEach(mapping => {
-        if (mapping.source && root.BpmnZeebeParser && typeof root.BpmnZeebeParser.extractFeelVariables === 'function') {
-          inputVariables.push(...root.BpmnZeebeParser.extractFeelVariables(mapping.source));
-        }
+        if (mapping.target) inputVariables.push(mapping.target);
       });
       activity.outputMappings.forEach(mapping => {
         if (mapping.target) outputVariables.push(mapping.target);
@@ -547,6 +660,8 @@
       calls,
       processOutputs: extractProcessOutputs(processEl),
       contract,
+      inputMappings: activityDetailsList.flatMap(activity => activity.inputMappings),
+      outputMappings: activityDetailsList.flatMap(activity => activity.outputMappings),
       inputVariables: uniqueExact(inputVariables),
       outputVariables: uniqueExact(outputVariables),
       dmnReferences: unique(activityDetailsList.map(activity => activity.decisionId).filter(Boolean))
@@ -654,8 +769,8 @@
   }
 
   function firstMetadataValue(metadata, definition) {
-    for (const key of definition.metadata) {
-      const value = metadata.values.get(normalizeKey(key)) || metadata.values.get(`doc_${definition.key}`);
+    for (const key of metadataKeys(definition)) {
+      const value = metadata.values.get(key);
       if (value) return value;
     }
     return '';
@@ -698,10 +813,10 @@
     addMatch('jobTypes', [activity.jobType]);
     const connectorValues = [
       activity.connectorId,
-      ...activity.properties
+      ...(activity.properties || [])
         .filter(item => /connector|system|application/i.test(item.key) && !SENSITIVE_KEY_PATTERN.test(item.key))
         .map(item => item.value),
-      ...activity.taskHeaders
+      ...(activity.taskHeaders || [])
         .filter(item => /connector|system|application/i.test(item.key) && !SENSITIVE_KEY_PATTERN.test(item.key))
         .map(item => item.value)
     ];
@@ -709,7 +824,7 @@
     const references = [
       activity.name,
       activity.documentation,
-      ...activity.properties.filter(item => !SENSITIVE_KEY_PATTERN.test(item.key)).map(item => item.value)
+      ...(activity.properties || []).filter(item => !SENSITIVE_KEY_PATTERN.test(item.key)).map(item => item.value)
     ].map(normalizeKey).filter(Boolean);
     const referenceEntries = Object.entries(thirdPartySystemMappings.references || {});
     references.forEach(reference => referenceEntries.forEach(([match, system]) => {
@@ -755,6 +870,10 @@
     ATTRIBUTE_DEFINITIONS.forEach(definition => {
       const value = firstMetadataValue(meta, definition);
       const normalized = value && normalizedMetadataValue(value, definition.key);
+      if (value && !normalized && definition.kind === 'select') {
+        add(definition.key, '', `${metadataRowSource(record, meta, definition)} · Valeur non reconnue : ${value}`, 'Déduit — à valider');
+        return;
+      }
       if (normalized) {
         const safeValue = definition.kind === 'tags' ? parseMetadataTags(normalized) : normalized;
         const status = definition.key === 'productionDiagram' && !isSafeProductionUrl(safeValue)
@@ -780,28 +899,74 @@
     }
     const objective = rows.get('objective');
     const hasStructuredDocumentation = ATTRIBUTE_DEFINITIONS.some(definition =>
-      metadataValuesForField(meta, definition).length > 0
+      meta.allValues && (meta.allValues.get(`doc_${definition.key}`) || []).length > 0
     );
     if (!objective.value && record.description && !hasStructuredDocumentation) {
       setInitialCell(objective, record.description, sourceForRecord(record, 'Documentation directement associée au processus BPMN.'), 'Extrait automatiquement');
     }
     const type = rows.get('processType');
-    if (!type.value) {
+    if (!type.value && !firstMetadataValue(meta, ATTRIBUTE_DEFINITIONS.find(item => item.key === 'processType'))) {
       if (record.parents.length) {
         setInitialCell(type, 'Sous-processus', sourceForRecord(record, 'Call Activity entrante dans le lot importé.'), 'Déduit — à valider');
       }
     }
 
     const reusable = rows.get('reusable');
-    if (!reusable.value && record.isShared) {
+    if (!reusable.value && !firstMetadataValue(meta, ATTRIBUTE_DEFINITIONS.find(item => item.key === 'reusable')) && record.isShared) {
       setInitialCell(reusable, 'Réutilisable', sourceForRecord(record, 'Processus appelé par plusieurs processus du lot; indice à valider.'), 'Déduit — à valider');
     }
 
     const prerequisites = rows.get('prerequisites');
+    const outputs = rows.get('outputs');
+    const initialInputs = arrayValue(prerequisites.value);
+    const initialOutputs = arrayValue(outputs.value);
     const requiredInputs = record.details.contract && record.details.contract.requiredInputs || [];
-    if (!hasCellValue(prerequisites) && requiredInputs.length) {
-      setInitialCell(prerequisites, uniqueExact(requiredInputs),
-        sourceForRecord(record, 'Variables consommées sans production identifiée; contrat statique BpmnZeebeParser, candidates à valider.'), 'Déduit — à valider');
+    const inputMappings = recordMappings(record, 'input');
+    const outputMappings = recordMappings(record, 'output');
+    const processOutputValues = uniqueExact((record.details.processOutputs || [])
+      .map(value => String(value || '').split(/\s*←\s*/)[0].trim()));
+    const prerequisiteDefinition = ATTRIBUTE_DEFINITIONS.find(item => item.key === 'prerequisites');
+    const outputDefinition = ATTRIBUTE_DEFINITIONS.find(item => item.key === 'outputs');
+    prerequisites.explicitValues = uniqueExact([
+      ...initialInputs,
+      ...metadataValuesForField(meta, prerequisiteDefinition).flatMap(parseMetadataTags)
+    ]);
+    outputs.explicitValues = uniqueExact([
+      ...initialOutputs,
+      ...metadataValuesForField(meta, outputDefinition).flatMap(parseMetadataTags),
+      ...processOutputValues
+    ]);
+    const inputMappingTargets = uniqueExact(inputMappings.map(mapping => mapping.target));
+    const outputMappingTargets = uniqueExact(outputMappings.map(mapping => mapping.target));
+    const inputCandidates = uniqueExact([...requiredInputs, ...inputMappingTargets])
+      .filter(value => !initialInputs.includes(value));
+    const outputCandidates = outputMappingTargets
+      .filter(value => !initialOutputs.includes(value) && !processOutputValues.includes(value));
+    const inputValues = uniqueExact([...initialInputs, ...requiredInputs, ...inputMappingTargets]);
+    const outputValues = uniqueExact([
+      ...initialOutputs,
+      ...processOutputValues,
+      ...outputMappingTargets
+    ]);
+
+    prerequisites.candidateValues = inputCandidates;
+    outputs.candidateValues = outputCandidates;
+    if (inputValues.length && inputCandidates.length) {
+      const source = [
+        initialInputs.length || prerequisites.conflict ? prerequisites.source : '',
+        sourceForRecord(record, 'Input Mappings BPMN et prérequis détectés par le contrat statique.')
+      ].filter(Boolean).join(' · ');
+      setInitialCell(prerequisites, inputValues, source, 'Déduit — à valider');
+    }
+    if (outputValues.length && (outputCandidates.length || processOutputValues.length)) {
+      const source = [
+        initialOutputs.length || outputs.conflict ? outputs.source : '',
+        sourceForRecord(record, outputCandidates.length
+          ? 'Output Mappings extraits automatiquement des activités BPMN.'
+          : 'Outputs explicitement déclarés au niveau du processus.')
+      ].filter(Boolean).join(' · ');
+      setInitialCell(outputs, outputValues, source,
+        outputCandidates.length || outputs.conflict ? 'Déduit — à valider' : 'Extrait automatiquement');
     }
 
     const participants = rows.get('participants');
@@ -834,7 +999,7 @@
         const ids = record.parents.map(parent => `${parent.name || 'Sans nom'} (${parent.id || 'ID absent'})`);
       setInitialCell(parents, unique(values),
         sourceForRecord(record, `Call Activities entrantes parmi les fichiers importés: ${ids.join(', ') || 'aucune référence résolue'}.`),
-        record.parents.length || record.ambiguousParentReferences.length ? 'Extrait automatiquement' : 'Déduit — à valider');
+        record.parents.length && !record.ambiguousParentReferences.length ? 'Extrait automatiquement' : 'Déduit — à valider');
     }
 
     const children = rows.get('children');
@@ -850,7 +1015,8 @@
       const ids = record.calls.map(call => `${call.activityName || call.activityId || 'Call Activity'} → ${call.calledElement}`);
       setInitialCell(children, unique(values),
         sourceForRecord(record, `Call Activities directes ${ids.join('; ') || 'aucune'}. Les dépendances transitives restent dans les détails techniques.`),
-        record.calls.length ? 'Extrait automatiquement' : 'Déduit — à valider');
+        record.calls.length && record.calls.every(call => call.status === 'resolved')
+          ? 'Extrait automatiquement' : 'Déduit — à valider');
     }
 
     const systems = rows.get('thirdPartySystems');
@@ -1062,10 +1228,27 @@
   function computeMetrics(model, selectedRecord) {
     const processes = selectedRecord ? [selectedRecord] : model.processes;
     const activities = processes.flatMap(process => process.details.activityDetails);
+    const inputMappings = processes.flatMap(process => recordMappings(process, 'input'));
+    const outputMappings = processes.flatMap(process => recordMappings(process, 'output'));
     const inputVariables = uniqueExact(processes.flatMap(process =>
-      (process.rows.find(row => row.key === 'prerequisites') || { value: [] }).value
+      arrayValue((process.rows.find(row => row.key === 'prerequisites') || {}).value)
     ));
-    const outputVariables = unique(processes.flatMap(process => process.details.outputVariables));
+    const outputVariables = uniqueExact(processes.flatMap(process =>
+      arrayValue((process.rows.find(row => row.key === 'outputs') || {}).value)
+    ));
+    const pendingVariables = new Set();
+    processes.forEach(process => {
+      ['prerequisites', 'outputs'].forEach(key => {
+        const row = process.rows.find(item => item.key === key);
+        if (!row) return;
+        const retainedValues = new Set(arrayValue(row.value));
+        uniqueExact(row.candidateValues || []).forEach(value => {
+          if (retainedValues.has(value)) {
+            pendingVariables.add(`${process.key || process.id}|${key}|${value}`);
+          }
+        });
+      });
+    });
     const participants = unique(processes.flatMap(process =>
       (process.rows.find(row => row.key === 'participants') || { value: [] }).value
     ));
@@ -1075,9 +1258,9 @@
     const parents = unique(processes.flatMap(process => process.parents.map(parent => parent.key)));
     const children = unique(processes.flatMap(process => process.children.map(child => child.key)));
     const attributeCount = selectedRecord
-      ? selectedRecord.rows.filter(row => row.status === 'À compléter' || row.status === 'Déduit — à valider').length
+      ? selectedRecord.rows.filter(isIdentityFieldIncomplete).length
       : processes.reduce((total, process) => total + process.rows.filter(row =>
-        row.status === 'À compléter' || row.status === 'Déduit — à valider'
+        isIdentityFieldIncomplete(row)
       ).length, 0);
     const extractedCount = processes.reduce((total, process) =>
       total + process.rows.filter(row => row.status === 'Extrait automatiquement').length, 0);
@@ -1089,6 +1272,11 @@
       childCount: children.length,
       inputCount: inputVariables.length,
       outputCount: outputVariables.length,
+      inputMappingCount: inputMappings.length,
+      distinctInputMappingCount: uniqueExact(inputMappings.map(mapping => mapping.target)).length,
+      outputMappingCount: outputMappings.length,
+      distinctOutputMappingCount: uniqueExact(outputMappings.map(mapping => mapping.target)).length,
+      variableReviewCount: pendingVariables.size,
       participantCount: participants.length,
       thirdPartySystemCount: thirdPartySystems.length,
       extractedCount,
@@ -1124,6 +1312,13 @@
         : status === 'Non applicable' ? 'na'
           : status === 'Déduit — à valider' ? 'inferred' : 'pending';
     return `<span class="pi-status pi-status--${type}">${escapeHtml(status)}</span>`;
+  }
+
+  function recordMappings(record, direction) {
+    const key = direction === 'input' ? 'inputMappings' : 'outputMappings';
+    const details = record.details || {};
+    if (Array.isArray(details[key])) return details[key];
+    return (details.activityDetails || []).flatMap(activity => activity[key] || []);
   }
 
   function renderEditor(row, index) {
@@ -1173,97 +1368,6 @@
     return `<div class="pi-process-list"><h3>Processus du lot</h3>${model.processes.map(record => `<div class="pi-process-list-item"><span>${escapeHtml(record.isShared ? 'Partagé' : record.parents.length ? 'Appelé' : record.isRoot ? 'Racine détectée' : 'À vérifier')}</span><strong>${escapeHtml(record.name)}</strong><code>${escapeHtml(record.id || 'ID absent')}</code><small>${escapeHtml(record.fileName)}</small></div>`).join('')}</div>`;
   }
 
-  function renderTechnicalDetails(processes, model) {
-    const processRows = processes.map(record => {
-      const properties = Array.from(record.details.metadata.values.entries())
-        .map(([key, value]) => `${key}: ${safeConfigurationValue(key, value)}`).join('\n');
-      const exporter = [record.exporter, record.details.rootAttributes.exporterVersion].filter(Boolean).join(' ');
-      return `<tr><td>${escapeHtml(record.name)}</td><td><code>${escapeHtml(record.id || '—')}</code></td><td>${escapeHtml(record.fileName)}</td><td>${record.isExecutable ? 'Oui' : 'Non / non déclaré'}</td><td>${escapeHtml(record.versionTag || '—')}</td><td>${escapeHtml(record.platform || '—')}</td><td>${escapeHtml(exporter || '—')}</td><td>${escapeHtml(redactInlineSecrets(record.description) || '—')}</td><td>${escapeHtml(properties || '—')}</td></tr>`;
-    }).join('');
-    const activities = processes.flatMap(record => record.details.activityDetails.map(activity => ({ process: record, activity })));
-    const activityRows = activities.map(({ process, activity }) => {
-      const assignment = [
-        ...activity.groups.map(value => `Groupe: ${value}`),
-        ...activity.users.map(value => `Utilisateur: ${value}`),
-        activity.assignee ? `Assignee: ${activity.assignee}` : '',
-        activity.formId ? `Form: ${activity.formId}` : '',
-        activity.priority ? `Priorité: ${activity.priority}` : '',
-        activity.dueDate ? `Due date: ${activity.dueDate}` : '',
-        activity.followUpDate ? `Follow-up: ${activity.followUpDate}` : '',
-        activity.jobType ? `Job type: ${activity.jobType}` : '',
-        activity.retries ? `Retries: ${activity.retries}` : '',
-        activity.calledElement ? `Appelle: ${activity.calledElement}` : '',
-        activity.decisionId ? `DMN: ${activity.decisionId}` : ''
-      ].filter(Boolean).join(' · ');
-      const io = [
-        activity.inputMappings.length ? `Inputs: ${activity.inputMappings.map(item => `${item.target || '?'} ← ${item.source || 'valeur non déclarée'}`).join(', ')}` : '',
-        activity.outputMappings.length ? `Outputs: ${activity.outputMappings.map(item => `${item.target || '?'} ← ${item.source || 'valeur non déclarée'}`).join(', ')}` : '',
-        activity.taskHeaders.length ? `Headers: ${activity.taskHeaders.map(item => `${item.key}=${safeConfigurationValue(item.key, item.value)}`).join(', ')}` : '',
-        activity.properties.length ? `Propriétés: ${activity.properties.map(item => `${item.key}=${safeConfigurationValue(item.key, item.value)}`).join(', ')}` : '',
-        activity.script ? `Script (non exécuté): ${redactInlineSecrets(activity.script)}` : ''
-      ].filter(Boolean).join('\n');
-      return `<tr><td>${escapeHtml(process.name)}</td><td>${escapeHtml(activity.type)}</td><td>${escapeHtml(activity.name)}</td><td><code>${escapeHtml(activity.id || '—')}</code></td><td>${escapeHtml(assignment || '—')}</td><td>${escapeHtml(redactInlineSecrets(io) || '—')}</td><td>${escapeHtml(redactInlineSecrets(activity.documentation) || '—')}</td></tr>`;
-    }).join('');
-    const gatewayRows = processes.flatMap(record => record.details.gateways.map(gateway =>
-      `<tr><td>${escapeHtml(record.name)}</td><td>${escapeHtml(gateway.type)}</td><td>${escapeHtml(gateway.name || 'Sans nom')}</td><td><code>${escapeHtml(gateway.id || '—')}</code></td><td>${escapeHtml(gateway.incoming.map(flow => `${flow.sourceRef || '?'} → ${flow.targetRef || '?'}${flow.condition ? ` [${flow.condition}]` : ''}`).join('\n') || '—')}</td><td>${escapeHtml(gateway.outgoing.map(flow => `${flow.sourceRef || '?'} → ${flow.targetRef || '?'}${flow.condition ? ` [${flow.condition}]` : ''}${flow.id && flow.id === gateway.defaultFlow ? ' (défaut)' : ''}`).join('\n') || '—')}</td></tr>`
-    )).join('');
-    const eventRows = processes.flatMap(record => record.details.events.map(event =>
-      `<tr><td>${escapeHtml(record.name)}</td><td>${escapeHtml(event.type)}</td><td>${escapeHtml(event.name || 'Sans nom')}</td><td><code>${escapeHtml(event.id || '—')}</code></td><td>${escapeHtml(event.attachedToRef || '—')}</td><td>${escapeHtml(event.definitions.join('\n') || '—')}</td></tr>`
-    )).join('');
-    const variableRows = processes.flatMap(record => {
-      const rows = [];
-      record.details.activityDetails.forEach(activity => {
-        activity.inputMappings.forEach(mapping => rows.push(`<tr><td>${escapeHtml(record.name)}</td><td>${escapeHtml(mapping.target || mapping.source || 'Expression sans identifiant')}</td><td>Mapping Input</td><td>${escapeHtml(`${activity.name} (${activity.id || 'ID absent'}) — source: ${mapping.source || 'non déclarée'}`)}</td></tr>`));
-        activity.outputMappings.forEach(mapping => rows.push(`<tr><td>${escapeHtml(record.name)}</td><td>${escapeHtml(mapping.target || mapping.source || 'Expression sans identifiant')}</td><td>Mapping Output</td><td>${escapeHtml(`${activity.name} (${activity.id || 'ID absent'}) — source: ${mapping.source || 'non déclarée'}`)}</td></tr>`));
-      });
-      (record.details.contract && record.details.contract.requiredInputs || []).forEach(name => rows.push(`<tr><td>${escapeHtml(record.name)}</td><td>${escapeHtml(name)}</td><td>Input candidat</td><td>Contrat calculé depuis les mappings, expressions et conditions</td></tr>`));
-      (record.details.contract && record.details.contract.producedVariables || []).forEach(name => rows.push(`<tr><td>${escapeHtml(record.name)}</td><td>${escapeHtml(name)}</td><td>Output produit</td><td>Contrat calculé depuis le BPMN</td></tr>`));
-      return rows;
-    }).join('');
-    const dependencyRows = processes.flatMap(record => record.calls.map(call => {
-      const status = call.status === 'resolved' ? `Importé : ${call.target.name}` : call.status === 'ambiguous' ? 'Référence ambiguë' : 'Fichier non importé';
-      return `<tr><td>${escapeHtml(record.name)} (${escapeHtml(record.id || 'ID absent')})</td><td>${escapeHtml(call.activityName || call.activityId || 'Call Activity')}</td><td><code>${escapeHtml(call.calledElement)}</code></td><td>${escapeHtml(status)}</td></tr>`;
-    })).join('');
-    const transitiveRows = processes.flatMap(record => getTransitiveChildren(record).map(({ process, depth }) =>
-      `<tr><td>${escapeHtml(record.name)}</td><td>${depth === 1 ? 'Direct' : `Transitif · niveau ${depth}`}</td><td>${escapeHtml(process.name)}</td><td><code>${escapeHtml(process.id || 'ID absent')}</code></td><td>${escapeHtml(process.fileName)}</td></tr>`
-    )).join('');
-    const cycleRows = findCycles(model.processes).map(cycle =>
-      `<li>${escapeHtml(cycle.map(record => `${record.name} (${record.id || 'ID absent'})`).join(' → '))}</li>`
-    ).join('');
-    const dmnRows = processes.flatMap(record => record.details.dmnReferences.map(id =>
-      `<li>${escapeHtml(record.name)} : ${escapeHtml(id)} (référence détectée, fichier DMN non vérifié)</li>`
-    )).join('');
-    const platformLabel = processes.map(record => record.platform).filter(Boolean);
-    return `<section class="pi-technical"><details><summary>Détails techniques BPMN — ${processes.reduce((sum, record) => sum + record.details.activityDetails.length, 0)} activités</summary><div class="pi-technical-content"><h4>Processus et métadonnées</h4><div class="pi-table-wrap"><table><thead><tr><th>Processus</th><th>ID</th><th>Fichier</th><th>Exécutable</th><th>Version métier</th><th>Plateforme</th><th>Exporteur / version</th><th>Documentation</th><th>Propriétés personnalisées</th></tr></thead><tbody>${processRows}</tbody></table></div><h4>Activités, affectations et mappings</h4><div class="pi-table-wrap"><table><thead><tr><th>Processus</th><th>Type</th><th>Nom</th><th>ID</th><th>Affectation / configuration</th><th>Inputs / Outputs</th><th>Documentation</th></tr></thead><tbody>${activityRows || '<tr><td colspan="7">Aucune activité détectée.</td></tr>'}</tbody></table></div><h4>Gateways et flux</h4><div class="pi-table-wrap"><table><thead><tr><th>Processus</th><th>Type</th><th>Nom</th><th>ID</th><th>Entrées</th><th>Sorties / conditions</th></tr></thead><tbody>${gatewayRows || '<tr><td colspan="6">Aucune gateway détectée.</td></tr>'}</tbody></table></div><h4>Événements</h4><div class="pi-table-wrap"><table><thead><tr><th>Processus</th><th>Type</th><th>Nom</th><th>ID</th><th>Attaché à</th><th>Définitions</th></tr></thead><tbody>${eventRows || '<tr><td colspan="6">Aucun événement détecté.</td></tr>'}</tbody></table></div><h4>Variables et portée</h4><div class="pi-table-wrap"><table><thead><tr><th>Processus</th><th>Variable</th><th>Rôle</th><th>Origine</th></tr></thead><tbody>${variableRows || '<tr><td colspan="4">Aucune variable de contrat détectée.</td></tr>'}</tbody></table></div><h4>Dépendances directes</h4><div class="pi-table-wrap"><table><thead><tr><th>Processus père</th><th>Call Activity</th><th>ID appelé</th><th>Résolution</th></tr></thead><tbody>${dependencyRows || '<tr><td colspan="4">Aucune Call Activity détectée.</td></tr>'}</tbody></table></div><h4>Dépendances transitives</h4><div class="pi-table-wrap"><table><thead><tr><th>Processus de départ</th><th>Relation</th><th>Processus atteint</th><th>ID</th><th>Fichier importé</th></tr></thead><tbody>${transitiveRows || '<tr><td colspan="5">Aucune dépendance transitive détectée.</td></tr>'}</tbody></table></div><p>Profondeur maximale détectée : <strong>${model.maxDepth}</strong>. Les activités sont comptées une seule fois par définition de processus; les vues hiérarchiques ne dupliquent pas les sous-processus partagés.</p>${cycleRows ? `<h4>Dépendances circulaires détectées</h4><ul>${cycleRows}</ul>` : ''}${dmnRows ? `<h4>Références DMN</h4><ul>${dmnRows}</ul>` : '<p>Aucune référence DMN explicite détectée.</p>'}${platformLabel.length ? `<p>Versions de plateforme présentes : ${escapeHtml(unique(platformLabel).join(', '))}</p>` : ''}</div></details></section>`;
-  }
-
-  function findCycles(records) {
-    const cycles = [];
-    const completed = new Set();
-    const path = [];
-    const active = new Map();
-    function visit(record) {
-      if (active.has(record.key)) {
-        const cycle = path.slice(active.get(record.key));
-        const signature = cycle.map(item => item.key).sort().join('|');
-        if (!completed.has(signature)) {
-          completed.add(signature);
-          cycles.push(cycle.concat(record));
-        }
-        return;
-      }
-      if (completed.has(record.key)) return;
-      active.set(record.key, path.length);
-      path.push(record);
-      record.children.forEach(visit);
-      path.pop();
-      active.delete(record.key);
-      completed.add(record.key);
-    }
-    records.forEach(visit);
-    return cycles;
-  }
-
   function renderResults() {
     const host = document.getElementById('processIdentityResults');
     if (!host) return;
@@ -1284,13 +1388,19 @@
       renderMetric('Processus détectés', metric.processCount, '', 'processCount'),
       renderMetric('Processus pères', metric.parentCount, '', 'parentCount'),
       renderMetric('Processus fils directs', metric.childCount, '', 'childCount'),
-      renderMetric('Inputs candidats / déclarés', metric.inputCount, '', 'inputCount'),
+      renderMetric('Prérequis retenus pour la fiche', metric.inputCount, '', 'inputCount'),
+      renderMetric('Paramètres de sortie retenus', metric.outputCount, '', 'outputCount'),
+      renderMetric('Variables à valider', metric.variableReviewCount, '', 'variableReviewCount'),
       renderMetric('Intervenants distincts', metric.participantCount, '', 'participantCount'),
       renderMetric('Systèmes tiers identifiés', metric.thirdPartySystemCount, '', 'thirdPartySystemCount'),
       renderMetric('Attributs extraits automatiquement', metric.extractedCount, '', 'extractedCount'),
       renderMetric('Attributs à compléter / valider', metric.incompleteCount, '', 'incompleteCount')
     ].join('');
     const technicalMetrics = [
+      renderMetric('Input Mappings détectés', metric.inputMappingCount, 'Occurrences du BPMN', 'inputMappingCount'),
+      renderMetric('Targets d’inputs distincts', metric.distinctInputMappingCount, '', 'distinctInputMappingCount'),
+      renderMetric('Output Mappings détectés', metric.outputMappingCount, 'Occurrences du BPMN', 'outputMappingCount'),
+      renderMetric('Targets d’outputs distincts', metric.distinctOutputMappingCount, '', 'distinctOutputMappingCount'),
       renderMetric('Activités', metric.activityCount, '', 'activityCount'),
       renderMetric('User Tasks', metric.userTaskCount, '', 'userTaskCount'),
       renderMetric('Service Tasks', metric.serviceTaskCount, '', 'serviceTaskCount'),
@@ -1304,17 +1414,35 @@
     const fileWarnings = model.duplicateIds.length
       ? `<div class="pi-notice pi-notice--warning"><strong>IDs de processus dupliqués entre fichiers</strong><ul>${model.duplicateIds.map(item => `<li><code>${escapeHtml(item.id)}</code> : ${item.records.map(record => escapeHtml(record.fileName)).join(', ')}. Les références à cet ID sont marquées ambiguës.</li>`).join('')}</ul></div>`
       : '';
-    const detailProcesses = selectedRecord ? [selectedRecord] : model.processes;
     const identity = selectedRecord
-      ? `${renderProcessSummary(selectedRecord)}<div class="pi-section-heading"><div><h3>Fiche d’identité Confluence</h3><p>Les propositions déduites restent à valider. Les modifications sont conservées en mémoire pour chaque processus.</p></div><div class="pi-actions"><button type="button" class="btn-ghost" id="processIdentityCopy">Copier la fiche</button><button type="button" class="btn-primary" id="processIdentityExport">Exporter en Word (.docx)</button></div></div>${renderRows(selectedRecord)}`
-      : `<div class="pi-global-note"><strong>Vue globale du lot</strong><span>Sélectionnez un processus pour afficher et modifier sa fiche Confluence. Le tableau global ci-dessous distingue les racines détectées des processus appelés.</span></div>${renderProcessList(model)}`;
-    host.innerHTML = `${renderErrors(state.errors)}${fileWarnings}<section class="pi-loaded-files"><div><strong>${model.files.length} fichier(s) chargé(s)</strong><ul>${files}</ul></div><label for="processIdentitySelect">Processus à documenter<select id="processIdentitySelect"><option value="__all__" ${state.selectedKey === '__all__' ? 'selected' : ''}>Vue globale du lot</option>${processOptions}</select></label></section><section class="pi-dashboard"><h3>Synthèse ${selectedRecord ? 'du processus sélectionné' : 'du lot importé'}</h3><div class="pi-kpi-grid">${metrics}</div><details class="pi-technical-kpis"><summary>Indicateurs techniques complémentaires</summary><div class="pi-kpi-grid">${technicalMetrics}</div></details></section>${identity}${renderTechnicalDetails(detailProcesses, model)}`;
+      ? `${renderProcessSummary(selectedRecord)}<div class="pi-section-heading"><div><h3>Fiche d’identité Confluence</h3><p>Les propositions déduites restent à valider. Les modifications sont conservées en mémoire pour chaque processus.</p></div><div class="pi-actions"><button type="button" class="btn-ghost" id="processIdentityCopy">Copier la fiche</button><button type="button" class="btn-primary" id="processIdentityExport"><span aria-hidden="true">↓</span> Exporter la fiche</button></div></div>${renderRows(selectedRecord)}`
+      : `<div class="pi-global-note"><div><strong>Vue globale du lot</strong><span>Sélectionnez un processus pour afficher et modifier sa fiche Confluence. Le tableau global ci-dessous distingue les racines détectées des processus appelés.</span></div><button type="button" class="btn-primary" id="processIdentityExport"><span aria-hidden="true">↓</span> Exporter la fiche</button></div>${renderProcessList(model)}`;
+    host.innerHTML = `${renderErrors(state.errors)}${fileWarnings}<section class="pi-loaded-files"><div><strong>${model.files.length} fichier(s) chargé(s)</strong><ul>${files}</ul></div><label for="processIdentitySelect">Processus à documenter<select id="processIdentitySelect"><option value="__all__" ${state.selectedKey === '__all__' ? 'selected' : ''}>Vue globale du lot</option>${processOptions}</select></label></section><section class="pi-dashboard"><h3>Synthèse ${selectedRecord ? 'du processus sélectionné' : 'du lot importé'}</h3><div class="pi-kpi-grid">${metrics}</div><details class="pi-technical-kpis"><summary>Indicateurs techniques complémentaires</summary><div class="pi-kpi-grid">${technicalMetrics}</div></details></section>${identity}${renderExportModal()}`;
     bindResultEvents(host);
   }
 
   function selectedRecord() {
     if (!state.model || state.selectedKey === '__all__') return null;
     return state.model.processes.find(record => record.key === state.selectedKey) || null;
+  }
+
+  function renderExportModal() {
+    return `<dialog class="pi-export-dialog" id="processIdentityExportDialog" aria-labelledby="processIdentityExportTitle">
+      <div class="pi-export-dialog__header">
+        <h2 id="processIdentityExportTitle">Exporter la fiche d'identité</h2>
+        <button type="button" class="pi-export-close" data-export-close aria-label="Fermer">×</button>
+      </div>
+      <p>Veuillez sélectionner un format d'exportation.</p>
+      <fieldset class="pi-export-options" aria-label="Format d'exportation">
+        <label><input type="radio" name="processIdentityExportFormat" value="docx" checked> Word (.docx)</label>
+        <label><input type="radio" name="processIdentityExportFormat" value="html"> HTML (.html)</label>
+      </fieldset>
+      <p class="pi-export-message" data-export-message role="alert" aria-live="assertive" hidden></p>
+      <div class="pi-export-dialog__actions">
+        <button type="button" class="btn-ghost" data-export-close>Annuler</button>
+        <button type="button" class="btn-primary" data-export-submit>Exporter</button>
+      </div>
+    </dialog>`;
   }
 
   function updateRowStatus(host, rowIndex) {
@@ -1381,7 +1509,38 @@
     const copyButton = host.querySelector('#processIdentityCopy');
     if (copyButton) copyButton.addEventListener('click', copyIdentitySheet);
     const exportButton = host.querySelector('#processIdentityExport');
-    if (exportButton) exportButton.addEventListener('click', exportIdentityDocx);
+    if (exportButton) exportButton.addEventListener('click', () => openExportModal(host));
+    const exportDialog = host.querySelector('#processIdentityExportDialog');
+    if (exportDialog) {
+      exportDialog.querySelectorAll('[data-export-close]').forEach(button =>
+        button.addEventListener('click', () => closeExportModal(exportDialog))
+      );
+      exportDialog.addEventListener('click', event => {
+        if (event.target === exportDialog) closeExportModal(exportDialog);
+      });
+      const submit = exportDialog.querySelector('[data-export-submit]');
+      if (submit) submit.addEventListener('click', () => {
+        const selected = exportDialog.querySelector('input[name="processIdentityExportFormat"]:checked');
+        if (selected) {
+          clearExportError(exportDialog);
+          exportIdentity(selected.value, host, exportDialog);
+        } else {
+          showExportError(exportDialog, 'Veuillez sélectionner un format d’exportation.');
+        }
+      });
+    }
+  }
+
+  function openExportModal(host) {
+    const exportDialog = host.querySelector('#processIdentityExportDialog');
+    if (!exportDialog || exportDialog.open || state.exportBusy) return;
+    const wordOption = exportDialog.querySelector('input[name="processIdentityExportFormat"][value="docx"]');
+    if (wordOption) wordOption.checked = true;
+    exportDialog.showModal();
+  }
+
+  function closeExportModal(exportDialog) {
+    if (exportDialog && exportDialog.open && !state.exportBusy) exportDialog.close();
   }
 
   function addTag(index, value) {
@@ -1398,7 +1557,9 @@
   function identityText(record) {
     return record.rows.map(row => {
       const value = displayValue(row.value) || '—';
-      return `${row.label}\t${value}`;
+      const status = row.status === 'Déduit — à valider' || row.status === 'Modifié manuellement'
+        ? ` [${row.status}]` : '';
+      return `${row.label}\t${value}${status}`;
     }).join('\n');
   }
 
@@ -1458,7 +1619,8 @@
     (rows || record.rows).forEach(row => {
       const value = displayValue(row.value).trim() || 'À compléter';
       const markedValue = row.status === 'Déduit — à valider'
-        ? `${value}\n[Déduit — à valider]` : value;
+        ? `${value}\n[Déduit — à valider]`
+        : row.status === 'Modifié manuellement' ? `${value}\n[Modifié manuellement]` : value;
       rowsData.push([row.label, redactInlineSecrets(markedValue)]);
     });
     const technicalRows = [['Élément', 'Type / ID', 'Détails']];
@@ -1472,8 +1634,6 @@
         activity.formId ? `Form ID : ${activity.formId}` : '',
         activity.jobType ? `Job Type : ${activity.jobType}` : '',
         activity.retries ? `Retries : ${activity.retries}` : '',
-        activity.inputs.length ? `Inputs : ${activity.inputs.join(', ')}` : '',
-        activity.outputs.length ? `Outputs : ${activity.outputs.join(', ')}` : '',
         activity.taskHeaders.length ? `Headers : ${activity.taskHeaders.map(item => `${item.key}=${safeConfigurationValue(item.key, item.value)}`).join(', ')}` : '',
         activity.properties.length ? `Propriétés : ${activity.properties.map(item => `${item.key}=${safeConfigurationValue(item.key, item.value)}`).join(', ')}` : '',
         activity.calledElement ? `Appelle : ${activity.calledElement}` : '',
@@ -1494,7 +1654,8 @@
     const dependencies = record.calls.map(call => {
       const resolution = call.status === 'resolved' ? `${call.target.name} (${call.calledElement})`
         : call.status === 'ambiguous' ? `${call.calledElement} (référence ambiguë)`
-          : `${call.calledElement} (fichier non importé)`;
+          : call.status === 'dynamic' ? `${call.calledElement} (expression dynamique, non exécutée)`
+            : `${call.calledElement} (fichier non importé)`;
       return `${call.activityName || call.activityId}: ${resolution}`;
     });
     const transitiveDependencies = getTransitiveChildren(record).map(({ process, depth }) =>
@@ -1506,14 +1667,174 @@
     (record.details.contract && record.details.contract.requiredInputs || []).forEach(name => technicalRows.push([
       name, 'Input candidat', 'Variable consommée non produite localement; à valider comme prérequis métier.'
     ]));
-    (record.details.contract && record.details.contract.producedVariables || []).forEach(name => technicalRows.push([
-      name, 'Output produit', 'Variable produite détectée par l’analyse statique du BPMN.'
-    ]));
     const customProperties = Array.from(record.details.metadata.values.entries())
       .map(([key, value]) => `${key}: ${safeConfigurationValue(key, value)}`).join('\n');
     if (customProperties) technicalRows.push(['Métadonnées personnalisées', 'Propriétés de processus', customProperties]);
     const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${wordParagraph('Fiche d’identité du processus', 'Title')}${wordParagraph(`Nom : ${record.name}`)}${wordParagraph(`Identifiant technique : ${record.id || 'Non renseigné'}`)}${wordParagraph(`Fichier source : ${record.fileName}`)}${wordParagraph(`Version métier : ${record.versionTag || 'Non renseignée'}`)}${wordParagraph(`Plateforme : ${record.platform || 'Non renseignée'}`)}${wordParagraph(`Exporteur BPMN : ${[record.exporter, record.details.rootAttributes.exporterVersion].filter(Boolean).join(' ') || 'Non renseigné'}`)}${wordParagraph(`Exécutable : ${record.isExecutable ? 'Oui' : 'Non / non déclaré'}`)}${wordParagraph(`Rôle dans le lot : ${record.isShared ? 'Processus partagé' : record.parents.length ? 'Processus appelé dans le lot' : record.isRoot ? 'Racine détectée dans le lot' : 'Rôle indéterminé'}`)}${wordParagraph('Attributs Confluence', 'Heading1')}${wordTable(rowsData)}${wordParagraph('Détails techniques BPMN', 'Heading1')}${wordTable(technicalRows)}${wordParagraph(`Profondeur maximale détectée dans le lot : ${model.maxDepth}`)}${wordParagraph(`Processus absents référencés : ${unique(record.missingReferences.map(ref => ref.calledElement)).join(', ') || 'Aucun'}`)}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr></w:body></w:document>`;
     return xml;
+  }
+
+  function buildWordDocumentForRecords(records, model) {
+    if (!Array.isArray(records) || !records.length) {
+      throw new Error('Aucun processus à exporter.');
+    }
+    if (records.length === 1) {
+      return buildWordDocument(records[0], records[0].rows, model);
+    }
+    const pageBreak = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
+    const bodyParts = records.map(record => {
+      const documentXml = buildWordDocument(record, record.rows, model);
+      const bodyStart = documentXml.indexOf('<w:body>') + '<w:body>'.length;
+      const sectionStart = documentXml.lastIndexOf('<w:sectPr>');
+      if (bodyStart < '<w:body>'.length || sectionStart < bodyStart) {
+        throw new Error('Structure Word invalide pour un processus.');
+      }
+      return documentXml.slice(bodyStart, sectionStart);
+    });
+    const sectionProperties = '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr>';
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${bodyParts.join(pageBreak)}${sectionProperties}</w:body></w:document>`;
+  }
+
+  function safeExportFileName(value) {
+    const baseName = String(value || '').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+      .replace(/[. ]+$/g, '')
+      .trim();
+    const normalized = baseName || 'Processus';
+    return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(normalized)
+      ? `_${normalized}`
+      : normalized;
+  }
+
+  function exportFileName(records, extension) {
+    if (!Array.isArray(records) || !records.length
+      || !['docx', 'html'].includes(extension)) {
+      throw new Error('Nom de fichier d’export invalide.');
+    }
+    if (records.length > 1) return `Fiches_Identite_Processus.${extension}`;
+    return `Fiche_Identite_${safeExportFileName(records[0].name || records[0].id)}.${extension}`;
+  }
+
+  function exportStatus(row) {
+    return row.status === 'Déduit — à valider' || row.status === 'Modifié manuellement'
+      ? `<small class="pi-export-status">${escapeHtml(row.status)}</small>`
+      : '';
+  }
+
+  function exportTagClass(row, value) {
+    if (row.key === 'processType') {
+      return value === 'Processus Principal' ? 'pi-export-tag--process-main' : 'pi-export-tag--process-sub';
+    }
+    if (row.key === 'reusable') {
+      return value === 'Réutilisable' ? 'pi-export-tag--reusable' : 'pi-export-tag--not-reusable';
+    }
+    const classes = {
+      owner: 'pi-export-tag--owner',
+      prerequisites: 'pi-export-tag--inputs',
+      outputs: 'pi-export-tag--outputs',
+      participants: 'pi-export-tag--participants',
+      parents: 'pi-export-tag--relations',
+      children: 'pi-export-tag--relations',
+      thirdPartySystems: 'pi-export-tag--systems'
+    };
+    return classes[row.key] || 'pi-export-tag--default';
+  }
+
+  function renderHtmlExportCell(row) {
+    const status = exportStatus(row);
+    if (row.key === 'productionDiagram') {
+      const value = redactInlineSecrets(displayValue(row.value)).trim();
+      const content = value && isSafeProductionUrl(value)
+        ? `<a href="${escapeHtml(value)}" target="_blank" rel="noopener noreferrer">${escapeHtml(value)}</a>`
+        : escapeHtml(value || 'À compléter');
+      return `<div class="pi-export-value">${content}</div>${status}`;
+    }
+    if (row.kind === 'tags' || row.kind === 'select') {
+      const values = (row.kind === 'tags' ? arrayValue(row.value) : [String(row.value || '')])
+        .map(value => redactInlineSecrets(value))
+        .filter(Boolean);
+      const content = values.length
+        ? `<div class="pi-export-tags">${values.map(value =>
+          `<span class="pi-export-tag ${exportTagClass(row, value)}">${escapeHtml(value)}</span>`
+        ).join('')}</div>`
+        : '<span class="pi-export-empty">À compléter</span>';
+      return `${content}${status}`;
+    }
+    const value = redactInlineSecrets(displayValue(row.value));
+    return `<div class="pi-export-value">${escapeHtml(value || 'À compléter')}</div>${status}`;
+  }
+
+  function generateIdentityHtml(records, exportedAt) {
+    if (!Array.isArray(records) || !records.length) {
+      throw new Error('Aucun processus à exporter en HTML.');
+    }
+    const headers = ATTRIBUTE_DEFINITIONS.map(definition =>
+      `<th scope="col" data-attribute="${escapeHtml(definition.key)}">${escapeHtml(definition.label)}</th>`
+    ).join('');
+    const body = records.map(record => `<tr>${ATTRIBUTE_DEFINITIONS.map(definition => {
+      const row = record.rows.find(item => item.key === definition.key)
+        || { key: definition.key, label: definition.label, kind: definition.kind, value: '', status: '' };
+      return `<td data-attribute="${escapeHtml(definition.key)}">${renderHtmlExportCell(row)}</td>`;
+    }).join('')}</tr>`).join('');
+    return `<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Liste des processus en production</title>
+  <style>
+    :root { color-scheme: light; font-family: Arial, Helvetica, sans-serif; color: #263445; background: #fff; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px; background: #fff; }
+    h1 { margin: 0 0 8px; color: #1f3b5b; font-size: 24px; }
+    .pi-export-date { margin: 0 0 18px; color: #64748b; font-size: 12px; }
+    .pi-export-table-scroll { max-height: calc(100vh - 100px); overflow: auto; border: 1px solid #d5dce5; }
+    table { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; font-size: 12px; }
+    th, td { min-width: 145px; max-width: 280px; padding: 10px; border-right: 1px solid #d5dce5; border-bottom: 1px solid #d5dce5; text-align: left; vertical-align: top; }
+    thead th { position: sticky; z-index: 1; top: 0; color: #344256; background: #edf0f3; font-weight: 700; }
+    tbody td { background: #fff; white-space: pre-wrap; overflow-wrap: break-word; }
+    th:nth-child(5), th:nth-child(7), td:nth-child(5), td:nth-child(7) { min-width: 250px; max-width: 340px; }
+    th:nth-child(8), th:nth-child(9), td:nth-child(8), td:nth-child(9) { min-width: 280px; max-width: 360px; }
+    th:nth-child(6), th:nth-child(10), th:nth-child(11), th:nth-child(12), th:nth-child(13),
+    td:nth-child(6), td:nth-child(10), td:nth-child(11), td:nth-child(12), td:nth-child(13) { min-width: 190px; }
+    .pi-export-tags { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 5px; }
+    .pi-export-tag { display: inline-block; max-width: 100%; padding: 4px 7px; border: 1px solid transparent; border-radius: 4px; font-size: 11px; font-weight: 700; line-height: 1.3; white-space: normal; word-break: normal; overflow-wrap: normal; }
+    .pi-export-tag--default { color: #334155; background: #f1f5f9; border-color: #cbd5e1; }
+    .pi-export-tag--process-main, .pi-export-tag--reusable, .pi-export-tag--outputs { color: #166534; background: #dcfce7; border-color: #86efac; }
+    .pi-export-tag--process-sub { color: #5b21b6; background: #ede9fe; border-color: #c4b5fd; }
+    .pi-export-tag--not-reusable { color: #991b1b; background: #fee2e2; border-color: #fca5a5; }
+    .pi-export-tag--owner { color: #9a3412; background: #ffedd5; border-color: #fdba74; }
+    .pi-export-tag--inputs { color: #1e3a8a; background: #dbeafe; border-color: #93c5fd; }
+    .pi-export-tag--participants { color: #6b21a8; background: #f3e8ff; border-color: #d8b4fe; }
+    .pi-export-tag--relations { color: #854d0e; background: #fef3c7; border-color: #fcd34d; }
+    .pi-export-tag--systems { color: #155e75; background: #cffafe; border-color: #67e8f9; }
+    .pi-export-status { display: block; margin-top: 6px; color: #64748b; font-size: 10px; }
+    .pi-export-empty { color: #94a3b8; font-style: italic; }
+    .pi-export-value { white-space: pre-wrap; overflow-wrap: break-word; }
+    a { color: #1769aa; }
+    @media print { .pi-export-table-scroll { max-height: none; overflow: visible; } thead { display: table-header-group; } }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Liste des processus en production</h1>
+    <p class="pi-export-date">Exporté le ${escapeHtml(exportedAt || new Date().toLocaleString('fr-FR'))}</p>
+    <div class="pi-export-table-scroll">
+      <table>
+        <thead><tr>${headers}</tr></thead>
+        <tbody>${body}</tbody>
+      </table>
+    </div>
+  </main>
+</body>
+</html>`;
+  }
+
+  function getExportData() {
+    if (!state.model || !state.model.processes.length) return { records: [], model: null };
+    const records = state.selectedKey === '__all__'
+      ? state.model.processes
+      : [selectedRecord()].filter(Boolean);
+    return { records, model: state.model };
   }
 
   const CRC_TABLE = (() => {
@@ -1612,27 +1933,67 @@
     return concatBytes([...localParts, centralDirectory, end]);
   }
 
-  function exportIdentityDocx() {
-    const record = selectedRecord();
-    if (!record) return;
+  function downloadExport(blob, fileName) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function exportIdentityToWord(data) {
+    const xml = buildWordDocumentForRecords(data.records, data.model);
+    const archive = createDocxArchive(xml);
+    const blob = new Blob([archive], {
+      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    });
+    downloadExport(blob, exportFileName(data.records, 'docx'));
+  }
+
+  function exportIdentityToHtml(data) {
+    const html = generateIdentityHtml(data.records, new Date().toLocaleString('fr-FR'));
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    downloadExport(blob, exportFileName(data.records, 'html'));
+  }
+
+  function exportIdentity(format, host, exportDialog) {
+    if (state.exportBusy) return;
+    const data = getExportData();
+    if (!data.records.length) {
+      showExportError(exportDialog, 'Aucun processus à exporter.');
+      return;
+    }
+    console.info(`[ProcessIdentity] Format d’export sélectionné : ${format}`);
+    const submit = exportDialog.querySelector('[data-export-submit]');
+    const exportButton = host.querySelector('#processIdentityExport');
+    let closeAfterExport = false;
+    state.exportBusy = true;
+    if (submit) submit.disabled = true;
+    if (exportButton) exportButton.disabled = true;
     try {
-      const xml = buildWordDocument(record, record.rows, state.model);
-      const archive = createDocxArchive(xml);
-      const blob = new Blob([archive], {
-        type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-      });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      const safeId = (record.id || record.name || 'Processus').replace(/[^a-zA-Z0-9._-]+/g, '_');
-      link.href = url;
-      link.download = `Fiche_Identite_${safeId}.docx`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
-      showMessage('Document Word généré localement.', 'success');
+      if (format === 'docx') {
+        exportIdentityToWord(data);
+        showMessage('Document Word généré localement.', 'success');
+        closeAfterExport = true;
+      } else if (format === 'html') {
+        exportIdentityToHtml(data);
+        showMessage('Fichier HTML autonome généré localement.', 'success');
+        closeAfterExport = true;
+      } else {
+        throw new Error('Format d’exportation inconnu.');
+      }
     } catch (error) {
-      showMessage(`Export Word impossible : ${error.message || error}`, 'error');
+      const message = `Export impossible : ${error.message || error}`;
+      console.error('[ProcessIdentity] Erreur d’export :', error.message || String(error));
+      showExportError(exportDialog, message);
+    } finally {
+      state.exportBusy = false;
+      if (submit) submit.disabled = false;
+      if (exportButton) exportButton.disabled = false;
+      if (closeAfterExport && exportDialog.open) exportDialog.close();
     }
   }
 
@@ -1642,6 +2003,22 @@
     status.textContent = message;
     status.className = `pi-message pi-message--${type || 'info'}`;
     status.hidden = false;
+  }
+
+  function showExportError(exportDialog, message) {
+    showMessage(message, 'error');
+    const exportMessage = exportDialog.querySelector('[data-export-message]');
+    if (exportMessage) {
+      exportMessage.textContent = message;
+      exportMessage.hidden = false;
+    }
+  }
+
+  function clearExportError(exportDialog) {
+    const exportMessage = exportDialog.querySelector('[data-export-message]');
+    if (!exportMessage) return;
+    exportMessage.hidden = true;
+    exportMessage.textContent = '';
   }
 
   function readFile(file) {
@@ -1803,6 +2180,9 @@
     xmlEscape,
     createDocxArchive,
     buildWordDocument,
+    buildWordDocumentForRecords,
+    generateIdentityHtml,
+    exportFileName,
     init,
     reset: resetModule
   };

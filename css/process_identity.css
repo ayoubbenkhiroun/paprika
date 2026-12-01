@@ -177,8 +177,7 @@
 
 .pi-dashboard,
 .pi-process-ident,
-.pi-process-list,
-.pi-technical {
+.pi-process-list {
   margin: 18px 0;
 }
 
@@ -225,16 +224,14 @@
   font-size: 10px;
 }
 
-.pi-technical-kpis,
-.pi-technical details {
+.pi-technical-kpis {
   margin-top: 12px;
   border: 1px solid var(--border-color);
   border-radius: var(--border-radius-md);
   background: var(--bg-card);
 }
 
-.pi-technical-kpis summary,
-.pi-technical summary {
+.pi-technical-kpis summary {
   padding: 12px 14px;
   color: var(--brand-primary);
   font-size: 12px;
@@ -451,8 +448,140 @@
 
 .pi-global-note {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
   color: var(--text-secondary);
+}
+
+.pi-global-note > div {
+  display: flex;
+  flex-direction: column;
+}
+
+.pi-export-dialog {
+  width: min(440px, calc(100vw - 32px));
+  max-width: 440px;
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 0;
+  border: 1px solid var(--border-color);
+  border-radius: var(--border-radius-lg);
+  color: var(--text-primary);
+  background: var(--bg-card);
+  box-shadow: 0 20px 60px rgba(15, 23, 42, 0.28);
+}
+
+.pi-export-dialog[open] {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+}
+
+.pi-export-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.48);
+  backdrop-filter: blur(2px);
+}
+
+.pi-export-dialog__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px 8px;
+}
+
+.pi-export-dialog__header h2 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 17px;
+}
+
+.pi-export-dialog > p {
+  margin: 0;
+  padding: 0 20px 14px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.pi-export-close {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  background: transparent;
+  font-size: 22px;
+  cursor: pointer;
+}
+
+.pi-export-close:hover {
+  color: var(--text-primary);
+  background: var(--bg-secondary);
+}
+
+.pi-export-options {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0 20px 18px;
+  border: 0;
+}
+
+.pi-export-options label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 11px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--border-radius-md);
+  color: var(--text-primary);
+  background: var(--bg-card);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.pi-export-options label:has(input:checked) {
+  border-color: var(--brand-cyan);
+  background: rgba(0, 156, 215, 0.06);
+}
+
+.pi-export-options input {
+  accent-color: var(--brand-cyan);
+}
+
+.pi-export-dialog__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--border-color);
+  background: var(--bg-secondary);
+}
+
+.pi-export-dialog > .pi-export-message {
+  margin: 0;
+  padding: 12px 20px;
+  border-top: 1px solid #fecaca;
+  color: #991b1b;
+  background: #fef2f2;
+  font-size: 12px;
+}
+
+.pi-export-message[hidden] {
+  display: none;
+}
+
+.pi-export-dialog button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.pi-export-dialog__actions button {
+  min-width: 92px;
 }
 
 .pi-process-list {
@@ -481,26 +610,6 @@
 .pi-table-wrap code {
   overflow-wrap: anywhere;
   font-size: 10px;
-}
-
-.pi-technical-content {
-  padding: 0 14px 14px;
-}
-
-.pi-technical-content h4 {
-  margin: 18px 0 8px;
-  font-size: 12px;
-}
-
-.pi-technical-content p,
-.pi-technical-content li {
-  color: var(--text-secondary);
-  font-size: 11px;
-  line-height: 1.5;
-}
-
-.pi-technical-content .pi-table-wrap {
-  margin-bottom: 12px;
 }
 
 .pi-empty-state {
@@ -561,5 +670,10 @@
 
   .pi-actions > button {
     flex: 1;
+  }
+
+  .pi-global-note {
+    align-items: stretch;
+    flex-direction: column;
   }
 }
