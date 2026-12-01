@@ -14,8 +14,16 @@ Processus fils, ST tiers et Diagramme en production.
 
 Les types de processus et la réutilisabilité utilisent des listes de choix.
 Les champs modifiables distinguent les valeurs extraites, déduites, à compléter
-et modifiées manuellement. Les utilisateurs peuvent restaurer la valeur
-d’origine et les indicateurs sont recalculés après modification.
+et modifiées manuellement. Les indicateurs sont recalculés après modification.
+Chaque ligne possède une action « Copier » pour copier uniquement la valeur
+courante du champ; « Copier la fiche » continue de copier toute la fiche.
+
+Si l’objectif n’est pas défini explicitement, il est proposé à partir de
+LP_Processus. Par exemple, « Déployer trans FH pour les sites DI » devient
+« Déploiement trans FH pour les sites DI »; « CDD - Réaliser l’intervention
+sur sites N » devient « Réalisation de l’intervention sur sites N ». La
+proposition est marquée « Déduit — à valider » et ne remplace jamais un objectif
+déjà extrait ou documenté.
 
 Règles d’extraction et de relations
 -----------------------------------
@@ -62,9 +70,11 @@ panneau inférieur « Détails techniques BPMN » a été retiré de l’interfa
 l’extraction BPMN et les données utilisées pour remplir la fiche restent
 inchangées.
 
-Les tags de la fiche restent modifiables. « Restaurer » rétablit la liste
-complète capturée à l’import; les changements de processus ne recréent pas les
-valeurs supprimées.
+Les tags de la fiche restent modifiables. L’action individuelle « Copier »
+copie le contenu courant du champ (les valeurs multiples sont séparées par des
+retours à la ligne). Si une valeur est ramenée manuellement à son contenu
+d’origine, son statut initial est rétabli. Les changements de processus ne
+recréent pas les valeurs supprimées.
 
 « Exporter la fiche » ouvre une modale avec Word (.docx) et HTML (.html), Word
 étant sélectionné par défaut. Les exports reprennent directement les lignes
@@ -79,6 +89,12 @@ validés, en-têtes fixes et défilement horizontal. La génération Word et HTM
 reste locale dans le renderer. L’export PDF de cette fiche a été retiré; les
 protections Electron existantes restent activées.
 
+Le DOCX ne contient que la fiche de chaque processus, son contexte d’identité
+et son diagramme éventuel. L’annexe « Détails techniques BPMN » (activités,
+gateways, événements, dépendances, inputs candidats, propriétés personnalisées,
+profondeur et références absentes) n’est plus incluse dans Word. Cette
+suppression ne change ni l’analyse BPMN ni l’export HTML.
+
 Fichiers concernés
 ------------------
 - js/process_identity.js : extraction BPMN, fiches, relations, édition,
@@ -88,35 +104,24 @@ Fichiers concernés
 - package.json : retrait du preload désormais inutilisé de la liste de fichiers
   packagés.
 - css/process_identity.css et index.html : styles de la modale et cache-busting.
-- tests/process_identity.test.js : tests d’export Word et HTML et multi-processus;
-  les tests propres au PDF ont été retirés.
+- js/process_identity_pdf.js et preload.js : supprimés; ils étaient dédiés
+  exclusivement à l’export PDF.
+- tests/process_identity.test.js : tests des champs, relations, règles
+  d’extraction, mappings, modifications/restaurations, métriques, noms de
+  fichiers, export Word/HTML, assemblage DOCX et images; les tests propres au
+  PDF ont été retirés.
 - js/app.js et js/pmg.js : changements antérieurs d’intégration; non modifiés
   pour l’évolution actuelle des exports.
 - js/pmg.js : option d’isolation des parents utilisée par le module sans
   modifier le comportement PMG par défaut.
-- tests/process_identity.test.js : tests des champs, relations, règles
-  d’extraction, configuration des systèmes tiers et export Word.
 
 Validation effectuée
 --------------------
-- Tests ciblés Node.js après retrait du PDF : 16 réussis sur 16.
+- Tests ciblés Node.js : 17 réussis sur 17 après l’ajout de la déduction de
+  l’objectif depuis LP_Processus. La suite comptait 16 tests avant cet ajout.
 - Vérification de syntaxe JavaScript et git diff --check : réussies.
 - Test de positionnement dans le navigateur local : centre exact à deux tailles
   de fenêtre (1295 × 756 et 1024 × 700), après défilement; position CSS `fixed`.
-- Le défaut de silence identifié dans le renderer était l’affichage des erreurs
-  uniquement dans `#processIdentityMessage`, derrière la modale ouverte. Le
-  message est maintenant visible dans la modale. La branche de format, le pont
-  preload et l’IPC sont câblés dans le code; les nouveaux logs permettront de
-  distinguer l’absence du pont, le rejet IPC, la génération et l’écriture.
-- L’erreur `Demande d’export PDF non autorisée` provenait du garde IPC. La
-  comparaison stricte des chaînes d’URL a été remplacée par une comparaison du
-  chemin local canonique, tout en conservant les contrôles d’émetteur et de
-  frame principal. Le test couvre un fragment et une query valides ainsi que le
-  rejet d’un autre fichier local. Le message générique ne permettait pas de
-  savoir lequel de ces contrôles échouait dans l’application; les tests
-  vérifient désormais les refus distincts pour l’émetteur, le frame, l’URL et
-  une fenêtre détruite. Il faut relancer l’application et reproduire l’export
-  pour obtenir le nom du contrôle réellement en échec.
 - Cause du problème initial : le champ « Prérequis » était alimenté uniquement
   par `getProcessContract().requiredInputs`, qui filtre les variables consommées
   sans production locale. L’inventaire des targets de mappings ne préremplissait
@@ -131,12 +136,142 @@ Validation effectuée
 - L’export PDF et son IPC ont été supprimés à la demande; le preload ne servait
   qu’à cette fonctionnalité et a donc été supprimé. Les autres mentions PDF du
   dépôt appartiennent à d’autres modules et n’ont pas été modifiées.
+- Une version intermédiaire de l’export PDF avait des diagnostics et des
+  validations IPC renforcées. Cette implémentation a ensuite été retirée à la
+  demande; elle ne fait pas partie du comportement final décrit ici.
 
 Limites connues
 ---------------
 La configuration des systèmes tiers est exposée par code et ne possède pas
 d’écran de configuration. Les targets des mappings sont intégrés aux champs,
 mais leur pertinence métier reste à valider par le PPO. L’analyse statique ne
-peut pas déterminer les
-variables propagées dynamiquement lorsque les options `propagateAll*Variables`
-sont activées, ni le contrat des processus fils non importés.
+peut pas déterminer les variables propagées dynamiquement lorsque les options
+`propagateAll*Variables` sont activées, ni le contrat des processus fils non
+importés.
+
+Ajout récent — diagrammes BPMN dans l’export Word
+-------------------------------------------------
+Chaque processus inclus dans l’export Word affiche maintenant son diagramme
+sous son nom et avant le tableau Confluence. Le rendu utilise le viewer
+Camunda déjà chargé pour la Vue Camunda PMG. Les processus provenant du même
+document BPMN partagent une seule image dans le DOCX, même si plusieurs
+sections de processus la réutilisent. Le document s’arrête après la fiche;
+l’annexe des détails techniques BPMN et les résumés de profondeur/références
+absentes ont été supprimés du DOCX.
+
+Le parcours est le suivant :
+1. `captureWordDiagrams()` regroupe les fiches par document XML BPMN et sérialise
+   chaque document une fois.
+2. `captureWordDiagram()` crée un conteneur hors écran de 1600 × 1000 px,
+   appelle `pmgCamundaGetViewerCtor()`, importe le XML, ajuste le canvas et
+   récupère le SVG. Le viewer et le conteneur sont toujours nettoyés.
+3. `getSvgImageDimensions()` valide le SVG et lit ses dimensions. `svgToPng()`
+   le dessine sur un canvas blanc, jusqu’à 2× d’échelle et 2400 px de largeur,
+   puis récupère les octets PNG.
+4. `wordDiagramParagraph()` génère le dessin OOXML centré, conserve les
+   proportions et limite sa taille à 6 120 000 × 4 572 000 EMU.
+   `wordDiagramCaption()` ajoute « Diagramme — {nom du fichier} » en italique
+   gris.
+5. `createDocxArchive()` ajoute les fichiers `word/media/diagrammeN.png`, la
+   déclaration `image/png` dans `[Content_Types].xml` et une relation image par
+   fichier source dans `word/_rels/document.xml.rels` (`rId101` et suivants).
+6. `exportIdentityToWord()` attend la génération des images et affiche
+   « Génération des diagrammes… ». `exportIdentity()` désactive les commandes
+   pendant l’export et les restaure dans son `finally`.
+
+Si une capture échoue, un avertissement est écrit dans la console et le DOCX
+est quand même généré sans l’image correspondante. Le writer ZIP interne a été
+étendu pour accepter des données binaires; aucune dépendance JSZip n’a été
+ajoutée.
+
+Fonctions clés de `js/process_identity.js`
+------------------------------------------
+- Lecture et sécurité XML : `validateAndParseXml()`, `processElements()`,
+  `localName()`, `directChildren()` et les helpers de normalisation/échappement.
+- Analyse BPMN : `metadataValues()`, `activityDetails()`, `extractMappings()`,
+  `extractProcessOutputs()`, `extractEvents()`, `extractGateways()` et
+  `extractProcessProperties()`.
+- Relations et fiches : `buildRelations()`, `makeIdentityRows()`,
+  `deriveObjectiveFromLpProcessus()`, `parseImportEntries()` et
+  `mergeImportModels()`, `removeProcessFromModel()` et `mapParsedProcess()`.
+- Interface, édition et indicateurs : `renderResults()`, `renderRows()`,
+  `renderEditor()`, `bindResultEvents()`, `setCellValue()` et `computeMetrics()`.
+- Copie et formats de sortie : `copyIdentitySheet()`, `buildWordDocument()`,
+  `buildWordDocumentForRecords()`, `generateIdentityHtml()`,
+  `createDocxArchive()` et `downloadExport()`.
+- Images du Word : `getSvgImageDimensions()`, `svgToPng()`,
+  `captureWordDiagram()`, `captureWordDiagrams()` et `wordDiagramParagraph()`.
+- Import et cycle de vie : `readFile()`, `importFiles()`, `resetModule()` et
+  `init()`.
+
+`tests/process_identity.test.js` couvre notamment l’ordre et la valeur des
+champs, les relations, les mappings, les modifications/restaurations, les
+exports Word/HTML et l’assemblage du ZIP. Les tests DOCX vérifient maintenant
+qu’une image issue d’un même fichier est réutilisable dans plusieurs sections,
+que chaque section a son dessin, sa légende et ses dimensions, et que les PNG
+ainsi que leurs relations sont présents dans l’archive. Ils vérifient aussi
+l’absence de l’annexe technique dans le DOCX tout en conservant la fiche et les
+diagrammes.
+
+Validation du rendu Word avec des BPMN du dépôt
+-----------------------------------------------
+La vérification de bout en bout a utilisé les fichiers BPMN VDR disponibles :
+`vdr ajout de couche\Process VDR AvecAjoutDeCouche.bpmn` et
+`vdr ajout de couche\VDR_Creer_GCR_MEL.bpmn` (un processus parent et un processus
+appelé). Aucun jeu de fichiers LP/SP correspondant n’était disponible.
+
+L’export déclenché depuis l’interface a produit une archive DOCX de 432 156
+octets contenant deux images PNG, de 2400 × 856 et 2400 × 672 px. Les cinq
+parties XML de l’archive ont été analysées sans erreur de parsing; le document
+contient deux dessins et deux légendes, et chaque PNG a une signature valide.
+Les images ont été ouvertes en aperçu et leurs diagrammes Camunda étaient
+visibles. Les changements manuels de valeurs inputs et outputs ont également
+été retrouvés dans les exports Word et HTML. Pendant un export retardé pour
+contrôle, le message de génération était affiché et les deux boutons d’export
+étaient désactivés.
+
+Cette vérification a analysé l’archive générée dans le renderer; elle ne
+correspond pas à une ouverture du fichier dans Microsoft Word. Après l’ajout de
+la déduction LP_Processus → Objectif et le retrait des détails techniques Word,
+les tests ciblés passent à 17/17. Les tests couvrent les exemples « Déployer »
+et « Réaliser », la priorité d’un objectif explicite et l’absence de l’annexe
+technique dans le DOCX.
+
+Périmètre exact de l’ajout d’images
+-----------------------------------
+Lors de l’ajout initial des diagrammes, les changements se limitaient à
+`js/process_identity.js` et `tests/process_identity.test.js`. Les fichiers
+d’intégration initiale du module (`index.html`, `js/app.js`,
+`css/process_identity.css` et l’option d’isolation de `js/pmg.js`) ainsi que le
+nettoyage antérieur de l’export PDF n’étaient pas modifiés par cet ajout.
+
+Gestion des processus après import
+----------------------------------
+Après le premier import, le bouton « Ajouter des fichiers BPMN » réutilise le
+sélecteur multiple existant. Les nouveaux fichiers sont ajoutés au lot au lieu
+de le remplacer; le glisser-déposer conserve le même comportement d’ajout. Un
+fichier identique (même nom et même contenu) déjà présent est ignoré et signalé.
+Les autres fichiers sélectionnés sont quand même analysés.
+
+Chaque processus peut être retiré indépendamment, depuis la vue globale ou
+depuis sa fiche. Une confirmation prévient que ses modifications manuelles
+seront supprimées. Les relations père/fils, les racines, la profondeur et les
+références sont recalculées après ajout ou retrait. Un fichier reste dans le
+lot tant qu’au moins un de ses processus y est présent. Les fiches des
+processus conservés, y compris leurs modifications manuelles, restent en
+mémoire. Ajouter ou retirer est bloqué pendant une importation ou un export.
+
+Dans `js/process_identity.js`, `mergeImportModels()` fusionne les processus et
+fichiers sans remplacer les fiches existantes; `removeProcessFromModel()`
+supprime un processus et retire son fichier uniquement s’il ne reste aucun
+autre processus associé. `rebuildModelRelations()` et
+`refreshRelationshipRows()` recalculent les liens et leurs lignes dérivées tout
+en préservant les champs modifiés manuellement. `removeProcess()` applique le
+retrait à l’état de l’interface et rafraîchit la vue.
+
+Fichiers modifiés pour cette évolution : `js/process_identity.js`,
+`css/process_identity.css`, `tests/process_identity.test.js` et ce document.
+Les tests ciblés couvrent l’ajout avec résolution d’une relation auparavant
+absente, la conservation d’une valeur manuelle, le recalcul après retrait et la
+suppression d’un fichier devenu vide. `node --test
+tests/process_identity.test.js` passe à 19/19 tests.

@@ -135,6 +135,10 @@
   background: var(--bg-card);
 }
 
+.pi-loaded-files > button {
+  flex-shrink: 0;
+}
+
 .pi-loaded-files ul {
   display: flex;
   flex-wrap: wrap;
@@ -430,13 +434,12 @@
 }
 
 .pi-tag-add .btn-ghost,
-.pi-restore {
+.pi-copy-field {
   padding: 5px 8px;
   font-size: 10px;
 }
 
-.pi-tag-add .btn-ghost:disabled,
-.pi-restore:disabled {
+.pi-tag-add .btn-ghost:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -593,12 +596,16 @@
 
 .pi-process-list-item {
   display: grid;
-  grid-template-columns: 150px minmax(150px, 1fr) minmax(120px, 0.7fr) minmax(160px, 0.8fr);
+  grid-template-columns: 150px minmax(150px, 1fr) minmax(120px, 0.7fr) minmax(160px, 0.8fr) auto;
   gap: 10px;
   align-items: center;
   padding: 9px 0;
   border-top: 1px solid var(--border-color);
   font-size: 11px;
+}
+
+.pi-process-remove {
+  white-space: nowrap;
 }
 
 .pi-process-list-item span,

@@ -7,6 +7,9 @@ const {
   makeIdentityRows,
   ATTRIBUTE_DEFINITIONS,
   setCellValue,
+  mergeImportModels,
+  removeProcessFromModel,
+  identityFieldText,
   computeMetrics,
   createDocxArchive,
   xmlEscape,
@@ -17,6 +20,38 @@ const {
   exportFileName,
   configureThirdPartySystemMappings
 } = require('../js/process_identity.js');
+
+function makeImportRecord({ key, fileIndex, fileName, id, name, calls = [] }) {
+  const record = {
+    key,
+    fileIndex,
+    processIndex: 0,
+    fileName,
+    id,
+    name,
+    hasName: true,
+    description: '',
+    versionTag: '',
+    isRoot: false,
+    isShared: false,
+    processData: { poolName: '' },
+    parents: [],
+    children: [],
+    ambiguousParentReferences: [],
+    calls,
+    details: {
+      metadata: { values: new Map(), allValues: new Map(), sources: new Map() },
+      events: [],
+      activityDetails: [],
+      processOutputs: [],
+      contract: null,
+      inputMappings: [],
+      outputMappings: []
+    }
+  };
+  record.rows = makeIdentityRows(record);
+  return record;
+}
 
 test('buildRelations resolves shared children and preserves missing references', () => {
   const first = { key: 'first', id: 'P1', calls: [{ calledElement: 'SHARED', activityName: 'Call 1' }] };
@@ -32,6 +67,110 @@ test('buildRelations resolves shared children and preserves missing references',
   assert.equal(first.calls[0].status, 'resolved');
   assert.equal(missingCaller.calls[0].status, 'missing');
   assert.deepEqual(missingCaller.missingReferences.map(reference => reference.calledElement), ['ABSENT']);
+});
+
+test('mergeImportModels appends processes, resolves new relationships, and preserves manual edits', () => {
+  const parent = makeImportRecord({
+    key: 'process-0-0',
+    fileIndex: 0,
+    fileName: 'parent.bpmn',
+    id: 'PARENT',
+    name: 'Processus parent',
+    calls: [{ calledElement: 'CHILD', activityName: 'Appeler le fils' }]
+  });
+  const existing = {
+    files: [{ fileName: 'parent.bpmn', fileIndex: 0, content: '<parent/>' }],
+    processes: [parent],
+    errors: [],
+    nextFileIndex: 1
+  };
+  setCellValue(parent.rows.find(row => row.key === 'objective'), 'Objectif saisi manuellement');
+  const childrenRow = parent.rows.find(row => row.key === 'children');
+  setCellValue(childrenRow, ['Relation saisie manuellement']);
+
+  const child = makeImportRecord({
+    key: 'process-1-0',
+    fileIndex: 1,
+    fileName: 'child.bpmn',
+    id: 'CHILD',
+    name: 'Processus fils'
+  });
+  const added = {
+    files: [{ fileName: 'child.bpmn', fileIndex: 1, content: '<child/>' }],
+    processes: [child],
+    errors: [],
+    nextFileIndex: 2
+  };
+
+  const merged = mergeImportModels(existing, added);
+
+  assert.deepEqual(merged.processes.map(record => record.key), ['process-0-0', 'process-1-0']);
+  assert.equal(merged.processes[0], parent);
+  assert.equal(parent.rows.find(row => row.key === 'objective').value, 'Objectif saisi manuellement');
+  assert.equal(parent.rows.find(row => row.key === 'objective').status, 'Modifié manuellement');
+  const refreshedChildrenRow = parent.rows.find(row => row.key === 'children');
+  assert.deepEqual(refreshedChildrenRow.value, ['Relation saisie manuellement']);
+  assert.deepEqual(refreshedChildrenRow.originalValue, ['Processus fils']);
+  setCellValue(refreshedChildrenRow, refreshedChildrenRow.originalValue);
+  assert.equal(refreshedChildrenRow.status, refreshedChildrenRow.originalStatus);
+  assert.equal(parent.calls[0].status, 'resolved');
+  assert.deepEqual(parent.children.map(record => record.key), ['process-1-0']);
+  assert.deepEqual(child.parents.map(record => record.key), ['process-0-0']);
+  assert.equal(merged.nextFileIndex, 2);
+});
+
+test('removeProcessFromModel recalculates relationships and drops only files with no remaining processes', () => {
+  const parent = makeImportRecord({
+    key: 'process-0-0',
+    fileIndex: 0,
+    fileName: 'combined.bpmn',
+    id: 'PARENT',
+    name: 'Processus parent',
+    calls: [{ calledElement: 'CHILD', activityName: 'Appeler le fils' }]
+  });
+  const sibling = makeImportRecord({
+    key: 'process-0-1',
+    fileIndex: 0,
+    fileName: 'combined.bpmn',
+    id: 'SIBLING',
+    name: 'Autre processus'
+  });
+  const child = makeImportRecord({
+    key: 'process-1-0',
+    fileIndex: 1,
+    fileName: 'child.bpmn',
+    id: 'CHILD',
+    name: 'Processus fils'
+  });
+  const initial = {
+    files: [
+      { fileName: 'combined.bpmn', fileIndex: 0, content: '<combined/>' },
+      { fileName: 'child.bpmn', fileIndex: 1, content: '<child/>' }
+    ],
+    processes: [parent, sibling],
+    errors: [],
+    nextFileIndex: 1
+  };
+  const model = mergeImportModels(initial, {
+    files: [initial.files[1]],
+    processes: [child],
+    errors: [],
+    nextFileIndex: 2
+  });
+
+  const result = removeProcessFromModel(model, child.key);
+
+  assert.equal(result.removed, child);
+  assert.deepEqual(result.model.processes.map(record => record.key), ['process-0-0', 'process-0-1']);
+  assert.deepEqual(result.model.files.map(file => file.fileName), ['combined.bpmn']);
+  assert.equal(parent.calls[0].status, 'missing');
+  assert.deepEqual(parent.children, []);
+  assert.deepEqual(parent.missingReferences.map(reference => reference.calledElement), ['CHILD']);
+
+  const withoutSibling = removeProcessFromModel(result.model, sibling.key);
+  assert.deepEqual(withoutSibling.model.files.map(file => file.fileName), ['combined.bpmn']);
+  const empty = removeProcessFromModel(withoutSibling.model, parent.key);
+  assert.equal(empty.model, null);
 });
 
 test('buildRelations marks duplicate process IDs ambiguous and bounds cycles', () => {
@@ -64,6 +203,12 @@ test('setCellValue marks manual edits and returns to the extracted status', () =
   assert.equal(row.status, 'Modifié manuellement');
   setCellValue(row, ['Groupe A']);
   assert.equal(row.status, 'Extrait automatiquement');
+});
+
+test('identityFieldText copies only the current field value and separates tag values by line', () => {
+  assert.equal(identityFieldText({ value: 'Valeur modifiée' }), 'Valeur modifiée');
+  assert.equal(identityFieldText({ value: ['inputA', 'inputB'] }), 'inputA\ninputB');
+  assert.equal(identityFieldText({ value: '' }), '');
 });
 
 test('makeIdentityRows keeps the 14 Confluence attributes in order without inventing a principal process', () => {
@@ -124,6 +269,49 @@ test('makeIdentityRows keeps the 14 Confluence attributes in order without inven
   assert.deepEqual(rows[11].value, ['Aucun processus fils identifié dans les fichiers importés']);
   assert.deepEqual(rows[12].value, []);
   assert.equal(rows[13].value, '');
+});
+
+test('makeIdentityRows proposes an objective from LP_Processus without replacing an explicit objective', () => {
+  const createRecord = (name, metadataEntries) => {
+    const values = new Map(metadataEntries || []);
+    return {
+      id: 'P1',
+      name,
+      fileName: 'process.bpmn',
+      hasName: true,
+      description: '',
+      processData: {},
+      parents: [],
+      ambiguousParentReferences: [],
+      calls: [],
+      details: {
+        metadata: {
+          values,
+          allValues: new Map(Array.from(values, ([key, value]) => [key, [value]])),
+          sources: new Map()
+        },
+        events: [],
+        activityDetails: [],
+        processOutputs: [],
+        contract: null
+      }
+    };
+  };
+  const deploy = makeIdentityRows(createRecord('Déployer trans FH pour les sites DI'));
+  const realize = makeIdentityRows(createRecord('Processus technique', [
+    ['lp_processus', 'CDD - Réaliser l’intervention sur sites N']
+  ]));
+  const explicit = makeIdentityRows(createRecord('Déployer trans FH', [
+    ['objective', 'Objectif métier explicite']
+  ]));
+
+  assert.equal(deploy[1].value, 'Déployer trans FH pour les sites DI');
+  assert.equal(deploy[4].value, 'Déploiement trans FH pour les sites DI');
+  assert.equal(deploy[4].status, 'Déduit — à valider');
+  assert.match(deploy[4].source, /LP_Processus/);
+  assert.equal(realize[4].value, 'Réalisation de l’intervention sur sites N');
+  assert.equal(explicit[4].value, 'Objectif métier explicite');
+  assert.equal(explicit[4].status, 'Extrait automatiquement');
 });
 
 test('makeIdentityRows prepopulates exact-deduplicated input and output candidates and restores the import snapshot', () => {
@@ -473,7 +661,7 @@ test('buildWordDocument exports current values in a two-column table with inferr
     },
     rows
   };
-  const xml = buildWordDocument(record, rows, { maxDepth: 1 });
+  const xml = buildWordDocument(record, rows);
   const mainTable = xml.match(/<w:tbl>.*?<\/w:tbl>/)[0];
 
   assert.equal((mainTable.match(/<w:gridCol/g) || []).length, 2);
@@ -485,9 +673,11 @@ test('buildWordDocument exports current values in a two-column table with inferr
   assert.match(xml, /Ligne 1<\/w:t><w:br\/><w:t[^>]*>Ligne 2/);
   assert.match(xml, /GCR<\/w:t><w:br\/><w:t[^>]*>\[Déduit — à valider\]/);
   assert.doesNotMatch(xml, /InternalInput|InternalOutput/);
+  assert.doesNotMatch(xml, /Détails techniques BPMN|Aucun détail complémentaire détecté|Profondeur maximale détectée|Processus absents référencés/);
 });
 
 test('buildWordDocumentForRecords keeps one complete Word section per process', () => {
+  const sourceDocument = {};
   const rows = ATTRIBUTE_DEFINITIONS.map(definition => ({
     key: definition.key,
     label: definition.label,
@@ -509,6 +699,7 @@ test('buildWordDocumentForRecords keeps one complete Word section per process', 
     children: [],
     calls: [],
     missingReferences: [],
+    processEl: { ownerDocument: sourceDocument },
     details: {
       rootAttributes: {},
       activityDetails: [],
@@ -523,11 +714,34 @@ test('buildWordDocumentForRecords keeps one complete Word section per process', 
     ...record,
     id: 'P2',
     name: 'Processus deux',
-    rows: rows.map(row => ({ ...row }))
+    rows: rows.map(row => ({ ...row })),
+    processEl: { ownerDocument: sourceDocument }
   };
-  const xml = buildWordDocumentForRecords([record, second], { maxDepth: 0 });
+  const diagram = {
+    index: 1,
+    fileName: 'un.bpmn',
+    mediaName: 'diagramme1.png',
+    relationshipId: 'rId101',
+    width: 1600,
+    height: 1000
+  };
+  const xml = buildWordDocumentForRecords(
+    [record, second],
+    new Map([[sourceDocument, diagram]])
+  );
 
   assert.equal((xml.match(/Fiche d’identité du processus/g) || []).length, 2);
+  assert.equal((xml.match(/<w:drawing>/g) || []).length, 2);
+  assert.equal((xml.match(/r:embed="rId101"/g) || []).length, 2);
+  assert.equal((xml.match(/Diagramme — un\.bpmn/g) || []).length, 2);
+  assert.match(xml, /<wp:docPr id="1" name="Diagramme 1"\/>/);
+  assert.match(xml, /<wp:docPr id="2" name="Diagramme 2"\/>/);
+  assert.match(xml, /<wp:extent cx="6120000" cy="3825000"\/>/);
+  assert.match(xml, /<w:rPr><w:i\/><w:color w:val="808080"\/><\/w:rPr>/);
+  assert.doesNotMatch(xml, /Détails techniques BPMN|Type \/ ID|Profondeur maximale détectée|Processus absents référencés/);
+  assert.ok(xml.indexOf('<w:drawing>') > xml.indexOf('Nom : Processus un'));
+  assert.ok(xml.indexOf('<w:drawing>') < xml.indexOf('Attributs Confluence'));
+  assert.match(xml, /xmlns:wp="http:\/\/schemas\.openxmlformats\.org\/drawingml\/2006\/wordprocessingDrawing"/);
   assert.match(xml, /Processus un/);
   assert.match(xml, /Processus deux/);
   assert.equal((xml.match(/<w:sectPr>/g) || []).length, 1);
@@ -572,25 +786,35 @@ test('exportFileName follows single and multi-process naming rules and sanitizes
 });
 
 test('createDocxArchive creates a local ZIP with the Word document parts', () => {
-  const archive = createDocxArchive('<?xml version="1.0"?><w:document/>');
+  const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const archive = createDocxArchive('<?xml version="1.0"?><w:document/>', [{
+    mediaName: 'diagramme1.png',
+    relationshipId: 'rId101',
+    png
+  }]);
   const view = new DataView(archive.buffer, archive.byteOffset, archive.byteLength);
   const decoder = new TextDecoder();
-  const names = [];
+  const entries = new Map();
   let offset = 0;
 
   while (offset + 30 <= archive.length && view.getUint32(offset, true) === 0x04034b50) {
     const dataSize = view.getUint32(offset + 18, true);
     const nameLength = view.getUint16(offset + 26, true);
     const extraLength = view.getUint16(offset + 28, true);
-    names.push(decoder.decode(archive.subarray(offset + 30, offset + 30 + nameLength)));
+    const name = decoder.decode(archive.subarray(offset + 30, offset + 30 + nameLength));
+    const dataStart = offset + 30 + nameLength + extraLength;
+    entries.set(name, archive.slice(dataStart, dataStart + dataSize));
     offset += 30 + nameLength + extraLength + dataSize;
   }
 
-  assert.ok(names.includes('[Content_Types].xml'));
-  assert.ok(names.includes('word/document.xml'));
-  assert.ok(names.includes('word/styles.xml'));
+  assert.ok(entries.has('[Content_Types].xml'));
+  assert.ok(entries.has('word/document.xml'));
+  assert.ok(entries.has('word/styles.xml'));
+  assert.deepEqual(entries.get('word/media/diagramme1.png'), png);
+  assert.match(decoder.decode(entries.get('[Content_Types].xml')), /<Default Extension="png" ContentType="image\/png"\/>/);
+  assert.match(decoder.decode(entries.get('word/_rels/document.xml.rels')), /Id="rId101"[^>]+Target="media\/diagramme1\.png"/);
   assert.equal(view.getUint32(archive.length - 22, true), 0x06054b50);
-  assert.equal(view.getUint16(archive.length - 12, true), names.length);
+  assert.equal(view.getUint16(archive.length - 12, true), entries.size);
 });
 
 test('xmlEscape removes control characters and escapes XML delimiters', () => {

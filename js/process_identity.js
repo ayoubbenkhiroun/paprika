@@ -287,6 +287,20 @@
     return null;
   }
 
+  function deriveObjectiveFromLpProcessus(value) {
+    const rawTitle = String(value || '').trim();
+    const prefixedTitle = rawTitle.match(/^[A-Z][A-Z0-9.-]{0,23}\s*[-–—:]\s+(.+)$/);
+    const title = prefixedTitle ? prefixedTitle[1].trim() : rawTitle;
+    const action = title.match(/^([A-Za-zÀ-ÖØ-öø-ÿ]+)([\s\S]*)$/);
+    if (!action) return title;
+
+    const verb = normalizeKey(action[1]);
+    const complement = action[2].trim();
+    if (verb === 'deployer') return `Déploiement${complement ? ` ${complement}` : ''}`;
+    if (verb === 'realiser') return `Réalisation${complement ? ` de ${complement}` : ''}`;
+    return title;
+  }
+
   function isSafeProductionUrl(value) {
     try {
       const url = new URL(String(value || '').trim());
@@ -681,6 +695,11 @@
       record.missingReferences = [];
       record.ambiguousReferences = [];
       record.ambiguousParentReferences = [];
+      record.calls.forEach(call => {
+        delete call.target;
+        delete call.candidates;
+        call.status = '';
+      });
     });
 
     records.forEach(caller => {
@@ -904,6 +923,14 @@
     if (!objective.value && record.description && !hasStructuredDocumentation) {
       setInitialCell(objective, record.description, sourceForRecord(record, 'Documentation directement associée au processus BPMN.'), 'Extrait automatiquement');
     }
+    if (!objective.value && lpProcessus.value) {
+      const derivedObjective = deriveObjectiveFromLpProcessus(lpProcessus.value);
+      if (derivedObjective) {
+        setInitialCell(objective, derivedObjective,
+          sourceForRecord(record, 'Objectif proposé à partir du champ LP_Processus.'),
+          'Déduit — à valider');
+      }
+    }
     const type = rows.get('processType');
     if (!type.value && !firstMetadataValue(meta, ATTRIBUTE_DEFINITIONS.find(item => item.key === 'processType'))) {
       if (record.parents.length) {
@@ -1064,6 +1091,8 @@
     ].filter(Boolean).join(' ');
     const record = {
       key: `process-${fileIndex}-${processIndex}`,
+      fileIndex,
+      processIndex,
       id,
       name: name || 'Processus sans nom',
       hasName: !!actualName,
@@ -1138,11 +1167,11 @@
     };
   }
 
-  function parseImportEntries(entries) {
+  function parseImportEntries(entries, startFileIndex) {
     const importedFiles = [];
     const processes = [];
     const errors = [];
-    let fileIndex = 0;
+    let fileIndex = Number.isInteger(startFileIndex) && startFileIndex > 0 ? startFileIndex : 0;
     for (const entry of entries) {
       try {
         const parsed = validateAndParseXml(entry.content, entry.fileName);
@@ -1179,7 +1208,12 @@
             processDataList[processIndex], processEl, entry, fileIndex, processIndex, parsed.xmlDoc
           ));
         });
-        importedFiles.push({ fileName: entry.fileName, size: entry.size || 0 });
+        importedFiles.push({
+          fileName: entry.fileName,
+          size: entry.size || 0,
+          content: entry.content,
+          fileIndex
+        });
         fileIndex++;
       } catch (error) {
         errors.push({ fileName: entry.fileName, message: error.message || String(error) });
@@ -1199,10 +1233,76 @@
       roots: relations.roots,
       maxDepth: relations.maxDepth,
       errors,
+      nextFileIndex: fileIndex,
       duplicateIds: Array.from(relations.byId.entries()).filter(([, records]) => records.length > 1)
         .map(([id, records]) => ({ id, records }))
     };
     return model;
+  }
+
+  function refreshRelationshipRows(records) {
+    const relationshipKeys = new Set(['processType', 'reusable', 'parents', 'children']);
+    records.forEach(record => {
+      const currentRows = Array.isArray(record.rows) ? record.rows : [];
+      const derivedRows = makeIdentityRows(record);
+      if (!currentRows.length) {
+        record.rows = derivedRows;
+        return;
+      }
+      const derivedByKey = new Map(derivedRows.map(row => [row.key, row]));
+      record.rows = currentRows.map(row => {
+        if (!relationshipKeys.has(row.key)) return row;
+        const derived = derivedByKey.get(row.key);
+        if (!derived) return row;
+        if (row.status !== 'Modifié manuellement') return derived;
+        return {
+          ...row,
+          source: derived.source,
+          originalValue: Array.isArray(derived.originalValue)
+            ? derived.originalValue.slice()
+            : derived.originalValue,
+          originalStatus: derived.originalStatus
+        };
+      });
+    });
+  }
+
+  function rebuildModelRelations(model, processes, files) {
+    const relations = buildRelations(processes);
+    refreshRelationshipRows(processes);
+    return {
+      ...model,
+      files,
+      processes,
+      roots: relations.roots,
+      maxDepth: relations.maxDepth,
+      duplicateIds: Array.from(relations.byId.entries()).filter(([, records]) => records.length > 1)
+        .map(([id, records]) => ({ id, records }))
+    };
+  }
+
+  function mergeImportModels(existing, added) {
+    const processes = existing.processes.concat(added.processes);
+    const model = rebuildModelRelations({
+      files: [],
+      errors: (existing.errors || []).concat(added.errors || []),
+      nextFileIndex: Math.max(existing.nextFileIndex || 0, added.nextFileIndex || 0)
+    }, processes, existing.files.concat(added.files));
+    return model;
+  }
+
+  function removeProcessFromModel(model, processKey) {
+    const removed = model.processes.find(record => record.key === processKey);
+    if (!removed) return { model, removed: null };
+    const processes = model.processes.filter(record => record.key !== processKey);
+    if (!processes.length) return { model: null, removed };
+
+    const remainingFileIndexes = new Set(processes.map(record => record.fileIndex));
+    const files = model.files.filter(file => remainingFileIndexes.has(file.fileIndex));
+    return {
+      model: rebuildModelRelations(model, processes, files),
+      removed
+    };
   }
 
   function getTransitiveChildren(record) {
@@ -1342,7 +1442,7 @@
   }
 
   function renderRows(record) {
-    return `<div class="pi-table-wrap"><table class="pi-identity-table"><thead><tr><th>Attribut</th><th>Valeur</th><th>Source de l’information</th><th>Statut</th><th>Action</th></tr></thead><tbody>${record.rows.map((row, index) => `<tr><th scope="row">${escapeHtml(row.label)}</th><td>${renderEditor(row, index)}</td><td class="pi-source">${escapeHtml(row.source)}</td><td data-status-cell="${index}">${renderStatus(row.status)}</td><td><button type="button" class="btn-ghost pi-restore" data-restore="${index}" ${row.status !== 'Modifié manuellement' ? 'disabled' : ''}>Restaurer</button></td></tr>`).join('')}</tbody></table></div>`;
+    return `<div class="pi-table-wrap"><table class="pi-identity-table"><thead><tr><th>Attribut</th><th>Valeur</th><th>Source de l’information</th><th>Statut</th><th>Action</th></tr></thead><tbody>${record.rows.map((row, index) => `<tr><th scope="row">${escapeHtml(row.label)}</th><td>${renderEditor(row, index)}</td><td class="pi-source">${escapeHtml(row.source)}</td><td data-status-cell="${index}">${renderStatus(row.status)}</td><td><button type="button" class="btn-ghost pi-copy-field" data-copy-field="${index}" aria-label="Copier la valeur du champ ${escapeHtml(row.label)}">Copier</button></td></tr>`).join('')}</tbody></table></div>`;
   }
 
   function processOptionLabel(record) {
@@ -1365,7 +1465,7 @@
   }
 
   function renderProcessList(model) {
-    return `<div class="pi-process-list"><h3>Processus du lot</h3>${model.processes.map(record => `<div class="pi-process-list-item"><span>${escapeHtml(record.isShared ? 'Partagé' : record.parents.length ? 'Appelé' : record.isRoot ? 'Racine détectée' : 'À vérifier')}</span><strong>${escapeHtml(record.name)}</strong><code>${escapeHtml(record.id || 'ID absent')}</code><small>${escapeHtml(record.fileName)}</small></div>`).join('')}</div>`;
+    return `<div class="pi-process-list"><h3>Processus du lot</h3>${model.processes.map(record => `<div class="pi-process-list-item"><span>${escapeHtml(record.isShared ? 'Partagé' : record.parents.length ? 'Appelé' : record.isRoot ? 'Racine détectée' : 'À vérifier')}</span><strong>${escapeHtml(record.name)}</strong><code>${escapeHtml(record.id || 'ID absent')}</code><small>${escapeHtml(record.fileName)}</small><button type="button" class="btn-ghost pi-process-remove" data-remove-process="${escapeHtml(record.key)}" aria-label="Retirer ${escapeHtml(record.name)} du lot">Retirer</button></div>`).join('')}</div>`;
   }
 
   function renderResults() {
@@ -1415,9 +1515,9 @@
       ? `<div class="pi-notice pi-notice--warning"><strong>IDs de processus dupliqués entre fichiers</strong><ul>${model.duplicateIds.map(item => `<li><code>${escapeHtml(item.id)}</code> : ${item.records.map(record => escapeHtml(record.fileName)).join(', ')}. Les références à cet ID sont marquées ambiguës.</li>`).join('')}</ul></div>`
       : '';
     const identity = selectedRecord
-      ? `${renderProcessSummary(selectedRecord)}<div class="pi-section-heading"><div><h3>Fiche d’identité Confluence</h3><p>Les propositions déduites restent à valider. Les modifications sont conservées en mémoire pour chaque processus.</p></div><div class="pi-actions"><button type="button" class="btn-ghost" id="processIdentityCopy">Copier la fiche</button><button type="button" class="btn-primary" id="processIdentityExport"><span aria-hidden="true">↓</span> Exporter la fiche</button></div></div>${renderRows(selectedRecord)}`
+      ? `${renderProcessSummary(selectedRecord)}<div class="pi-section-heading"><div><h3>Fiche d’identité Confluence</h3><p>Les propositions déduites restent à valider. Les modifications sont conservées en mémoire pour chaque processus.</p></div><div class="pi-actions"><button type="button" class="btn-ghost" id="processIdentityCopy">Copier la fiche</button><button type="button" class="btn-ghost pi-process-remove" data-remove-process="${escapeHtml(selectedRecord.key)}">Retirer ce processus</button><button type="button" class="btn-primary" id="processIdentityExport"><span aria-hidden="true">↓</span> Exporter la fiche</button></div></div>${renderRows(selectedRecord)}`
       : `<div class="pi-global-note"><div><strong>Vue globale du lot</strong><span>Sélectionnez un processus pour afficher et modifier sa fiche Confluence. Le tableau global ci-dessous distingue les racines détectées des processus appelés.</span></div><button type="button" class="btn-primary" id="processIdentityExport"><span aria-hidden="true">↓</span> Exporter la fiche</button></div>${renderProcessList(model)}`;
-    host.innerHTML = `${renderErrors(state.errors)}${fileWarnings}<section class="pi-loaded-files"><div><strong>${model.files.length} fichier(s) chargé(s)</strong><ul>${files}</ul></div><label for="processIdentitySelect">Processus à documenter<select id="processIdentitySelect"><option value="__all__" ${state.selectedKey === '__all__' ? 'selected' : ''}>Vue globale du lot</option>${processOptions}</select></label></section><section class="pi-dashboard"><h3>Synthèse ${selectedRecord ? 'du processus sélectionné' : 'du lot importé'}</h3><div class="pi-kpi-grid">${metrics}</div><details class="pi-technical-kpis"><summary>Indicateurs techniques complémentaires</summary><div class="pi-kpi-grid">${technicalMetrics}</div></details></section>${identity}${renderExportModal()}`;
+    host.innerHTML = `${renderErrors(state.errors)}${fileWarnings}<section class="pi-loaded-files"><div><strong>${model.files.length} fichier(s) chargé(s)</strong><ul>${files}</ul></div><label for="processIdentitySelect">Processus à documenter<select id="processIdentitySelect"><option value="__all__" ${state.selectedKey === '__all__' ? 'selected' : ''}>Vue globale du lot</option>${processOptions}</select></label><button type="button" class="btn-ghost" id="processIdentityAddFiles">Ajouter des fichiers BPMN</button></section><section class="pi-dashboard"><h3>Synthèse ${selectedRecord ? 'du processus sélectionné' : 'du lot importé'}</h3><div class="pi-kpi-grid">${metrics}</div><details class="pi-technical-kpis"><summary>Indicateurs techniques complémentaires</summary><div class="pi-kpi-grid">${technicalMetrics}</div></details></section>${identity}${renderExportModal()}`;
     bindResultEvents(host);
   }
 
@@ -1449,9 +1549,7 @@
     const record = selectedRecord();
     if (!record) return;
     const cell = host.querySelector(`[data-status-cell="${rowIndex}"]`);
-    const restoreButton = host.querySelector(`[data-restore="${rowIndex}"]`);
     if (cell) cell.innerHTML = renderStatus(record.rows[rowIndex].status);
-    if (restoreButton) restoreButton.disabled = record.rows[rowIndex].status !== 'Modifié manuellement';
     const metrics = computeMetrics(state.model, record);
     Object.entries(metrics).forEach(([key, value]) => {
       const metric = host.querySelector(`[data-pi-metric="${key}"]`);
@@ -1465,6 +1563,20 @@
       state.selectedKey = select.value;
       renderResults();
     });
+    const addFilesButton = host.querySelector('#processIdentityAddFiles');
+    if (addFilesButton) addFilesButton.addEventListener('click', () => {
+      if (state.busy || state.exportBusy) return;
+      const input = document.getElementById('processIdentityFileInput');
+      if (input) input.click();
+    });
+    host.querySelectorAll('[data-remove-process]').forEach(button => button.addEventListener('click', () => {
+      if (state.busy || state.exportBusy || !state.model) return;
+      const processKey = button.dataset.removeProcess;
+      const record = state.model.processes.find(item => item.key === processKey);
+      if (!record || typeof root.confirm !== 'function') return;
+      if (!root.confirm(`Retirer « ${record.name} » du lot ? Ses modifications manuelles seront perdues.`)) return;
+      removeProcess(processKey);
+    }));
     host.querySelectorAll('[data-value-editor]').forEach(editor => {
       const eventName = editor.tagName === 'TEXTAREA' ? 'change' : 'change';
       editor.addEventListener(eventName, () => {
@@ -1498,13 +1610,8 @@
       setCellValue(row, values);
       renderResults();
     }));
-    host.querySelectorAll('[data-restore]').forEach(button => button.addEventListener('click', () => {
-      const record = selectedRecord();
-      if (!record) return;
-      const row = record.rows[Number(button.dataset.restore)];
-      row.value = Array.isArray(row.originalValue) ? row.originalValue.slice() : row.originalValue;
-      row.status = row.originalStatus;
-      renderResults();
+    host.querySelectorAll('[data-copy-field]').forEach(button => button.addEventListener('click', () => {
+      copyIdentityField(Number(button.dataset.copyField));
     }));
     const copyButton = host.querySelector('#processIdentityCopy');
     if (copyButton) copyButton.addEventListener('click', copyIdentitySheet);
@@ -1563,31 +1670,60 @@
     }).join('\n');
   }
 
+  function identityFieldText(row) {
+    return displayValue(row.value);
+  }
+
+  async function copyTextToClipboard(text) {
+    let clipboardError;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+      clipboardError = new Error('Clipboard API indisponible.');
+    } catch (error) {
+      clipboardError = error;
+    }
+
+    const helper = document.createElement('textarea');
+    helper.value = text;
+    helper.style.position = 'fixed';
+    helper.style.opacity = '0';
+    document.body.appendChild(helper);
+    let copied = false;
+    try {
+      helper.select();
+      copied = document.execCommand('copy');
+    } finally {
+      helper.remove();
+    }
+    if (!copied) {
+      throw new Error(`Copie de secours impossible${clipboardError ? ` : ${clipboardError.message || clipboardError}` : '.'}`);
+    }
+  }
+
+  async function copyIdentityField(rowIndex) {
+    const record = selectedRecord();
+    const row = record && record.rows[rowIndex];
+    if (!row) return;
+    try {
+      await copyTextToClipboard(identityFieldText(row));
+      showMessage(`Champ « ${row.label} » copié dans le presse-papiers.`, 'success');
+    } catch (error) {
+      showMessage(`Copie impossible : ${error.message || error}`, 'error');
+    }
+  }
+
   async function copyIdentitySheet() {
     const record = selectedRecord();
     if (!record) return;
     const text = identityText(record);
     try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(text);
-      } else {
-        throw new Error('Clipboard API indisponible.');
-      }
+      await copyTextToClipboard(text);
       showMessage('Fiche copiée dans le presse-papiers.', 'success');
     } catch (error) {
-      const helper = document.createElement('textarea');
-      helper.value = text;
-      helper.style.position = 'fixed';
-      helper.style.opacity = '0';
-      document.body.appendChild(helper);
-      helper.select();
-      const copied = document.execCommand('copy');
-      helper.remove();
-      if (!copied) {
-        showMessage(`Copie impossible : ${error.message || error}`, 'error');
-        return;
-      }
-      showMessage('Fiche copiée dans le presse-papiers.', 'success');
+      showMessage(`Copie impossible : ${error.message || error}`, 'error');
     }
   }
 
@@ -1614,7 +1750,19 @@
     return `<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/>${border}</w:tblPr><w:tblGrid>${rows[0].map(() => '<w:gridCol w:w="2400"/>').join('')}</w:tblGrid>${rows.map((row, rowIndex) => `<w:tr>${row.map(value => `<w:tc><w:tcPr>${rowIndex === 0 ? '<w:shd w:fill="EAF2F8"/>' : ''}</w:tcPr>${wordParagraph(value)}</w:tc>`).join('')}</w:tr>`).join('')}</w:tbl>`;
   }
 
-  function buildWordDocument(record, rows, model) {
+  function wordDiagramParagraph(image, drawingId) {
+    const scale = Math.min(6120000 / image.width, 4572000 / image.height);
+    const cx = Math.round(image.width * scale);
+    const cy = Math.round(image.height * scale);
+    const id = drawingId || image.index;
+    return `<w:p><w:pPr><w:spacing w:after="40"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${id}" name="Diagramme ${id}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${id}" name="${xmlEscape(image.mediaName)}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${xmlEscape(image.relationshipId)}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
+  }
+
+  function wordDiagramCaption(fileName) {
+    return `<w:p><w:pPr><w:spacing w:after="40"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:i/><w:color w:val="808080"/></w:rPr><w:t xml:space="preserve">${xmlEscape(`Diagramme — ${fileName}`)}</w:t></w:r></w:p>`;
+  }
+
+  function buildWordDocument(record, rows, diagramsByDocument, drawingId) {
     const rowsData = [['Attribut', 'Valeur']];
     (rows || record.rows).forEach(row => {
       const value = displayValue(row.value).trim() || 'À compléter';
@@ -1623,67 +1771,28 @@
         : row.status === 'Modifié manuellement' ? `${value}\n[Modifié manuellement]` : value;
       rowsData.push([row.label, redactInlineSecrets(markedValue)]);
     });
-    const technicalRows = [['Élément', 'Type / ID', 'Détails']];
-    record.details.activityDetails.forEach(activity => technicalRows.push([
-      activity.name,
-      `${activity.type} / ${activity.id || 'ID absent'}`,
-      [
-        activity.groups.length ? `Groupes candidats : ${activity.groups.join(', ')}` : '',
-        activity.users.length ? `Utilisateurs candidats : ${activity.users.join(', ')}` : '',
-        activity.assignee ? `Assignee : ${activity.assignee}` : '',
-        activity.formId ? `Form ID : ${activity.formId}` : '',
-        activity.jobType ? `Job Type : ${activity.jobType}` : '',
-        activity.retries ? `Retries : ${activity.retries}` : '',
-        activity.taskHeaders.length ? `Headers : ${activity.taskHeaders.map(item => `${item.key}=${safeConfigurationValue(item.key, item.value)}`).join(', ')}` : '',
-        activity.properties.length ? `Propriétés : ${activity.properties.map(item => `${item.key}=${safeConfigurationValue(item.key, item.value)}`).join(', ')}` : '',
-        activity.calledElement ? `Appelle : ${activity.calledElement}` : '',
-        redactInlineSecrets(activity.documentation),
-        activity.script ? `Script (non exécuté) : ${redactInlineSecrets(activity.script)}` : ''
-      ].filter(Boolean).join('\n') || 'Aucun détail complémentaire détecté'
-    ]));
-    record.details.gateways.forEach(gateway => technicalRows.push([
-      gateway.name || 'Gateway sans nom',
-      `${gateway.type} / ${gateway.id || 'ID absent'}`,
-      `Entrées : ${gateway.incoming.map(flow => flow.sourceRef).join(', ') || '—'}\nSorties : ${gateway.outgoing.map(flow => `${flow.targetRef}${flow.condition ? ` [${flow.condition}]` : ''}`).join(', ') || '—'}`
-    ]));
-    record.details.events.forEach(event => technicalRows.push([
-      event.name || 'Événement sans nom',
-      `${event.type} / ${event.id || 'ID absent'}`,
-      event.definitions.join(', ') || 'Aucune définition détaillée'
-    ]));
-    const dependencies = record.calls.map(call => {
-      const resolution = call.status === 'resolved' ? `${call.target.name} (${call.calledElement})`
-        : call.status === 'ambiguous' ? `${call.calledElement} (référence ambiguë)`
-          : call.status === 'dynamic' ? `${call.calledElement} (expression dynamique, non exécutée)`
-            : `${call.calledElement} (fichier non importé)`;
-      return `${call.activityName || call.activityId}: ${resolution}`;
-    });
-    const transitiveDependencies = getTransitiveChildren(record).map(({ process, depth }) =>
-      `${depth === 1 ? 'Direct' : `Transitif, niveau ${depth}`} : ${process.name} (${process.id || 'ID absent'})`
-    );
-    technicalRows.push(['Processus pères', 'Call Activities entrantes', record.parents.map(parent => `${parent.name} (${parent.id || 'ID absent'})`).join(', ') || 'Aucun processus père identifié dans les fichiers importés']);
-    technicalRows.push(['Processus fils', 'Call Activities sortantes', dependencies.join('\n') || 'Aucune Call Activity détectée']);
-    technicalRows.push(['Dépendances transitives', 'Niveaux directs et transitifs', transitiveDependencies.join('\n') || 'Aucune dépendance importée détectée']);
-    (record.details.contract && record.details.contract.requiredInputs || []).forEach(name => technicalRows.push([
-      name, 'Input candidat', 'Variable consommée non produite localement; à valider comme prérequis métier.'
-    ]));
-    const customProperties = Array.from(record.details.metadata.values.entries())
-      .map(([key, value]) => `${key}: ${safeConfigurationValue(key, value)}`).join('\n');
-    if (customProperties) technicalRows.push(['Métadonnées personnalisées', 'Propriétés de processus', customProperties]);
-    const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${wordParagraph('Fiche d’identité du processus', 'Title')}${wordParagraph(`Nom : ${record.name}`)}${wordParagraph(`Identifiant technique : ${record.id || 'Non renseigné'}`)}${wordParagraph(`Fichier source : ${record.fileName}`)}${wordParagraph(`Version métier : ${record.versionTag || 'Non renseignée'}`)}${wordParagraph(`Plateforme : ${record.platform || 'Non renseignée'}`)}${wordParagraph(`Exporteur BPMN : ${[record.exporter, record.details.rootAttributes.exporterVersion].filter(Boolean).join(' ') || 'Non renseigné'}`)}${wordParagraph(`Exécutable : ${record.isExecutable ? 'Oui' : 'Non / non déclaré'}`)}${wordParagraph(`Rôle dans le lot : ${record.isShared ? 'Processus partagé' : record.parents.length ? 'Processus appelé dans le lot' : record.isRoot ? 'Racine détectée dans le lot' : 'Rôle indéterminé'}`)}${wordParagraph('Attributs Confluence', 'Heading1')}${wordTable(rowsData)}${wordParagraph('Détails techniques BPMN', 'Heading1')}${wordTable(technicalRows)}${wordParagraph(`Profondeur maximale détectée dans le lot : ${model.maxDepth}`)}${wordParagraph(`Processus absents référencés : ${unique(record.missingReferences.map(ref => ref.calledElement)).join(', ') || 'Aucun'}`)}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr></w:body></w:document>`;
+    const sourceDocument = record.processEl && record.processEl.ownerDocument;
+    const diagram = diagramsByDocument && sourceDocument
+      ? diagramsByDocument.get(sourceDocument)
+      : null;
+    const diagramContent = diagram
+      ? `${wordDiagramParagraph(diagram, drawingId)}${wordDiagramCaption(record.fileName)}`
+      : '';
+    const namespaces = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"';
+    const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${namespaces}><w:body>${wordParagraph('Fiche d’identité du processus', 'Title')}${wordParagraph(`Nom : ${record.name}`)}${diagramContent}${wordParagraph(`Identifiant technique : ${record.id || 'Non renseigné'}`)}${wordParagraph(`Fichier source : ${record.fileName}`)}${wordParagraph(`Version métier : ${record.versionTag || 'Non renseignée'}`)}${wordParagraph(`Plateforme : ${record.platform || 'Non renseignée'}`)}${wordParagraph(`Exporteur BPMN : ${[record.exporter, record.details.rootAttributes.exporterVersion].filter(Boolean).join(' ') || 'Non renseigné'}`)}${wordParagraph(`Exécutable : ${record.isExecutable ? 'Oui' : 'Non / non déclaré'}`)}${wordParagraph(`Rôle dans le lot : ${record.isShared ? 'Processus partagé' : record.parents.length ? 'Processus appelé dans le lot' : record.isRoot ? 'Racine détectée dans le lot' : 'Rôle indéterminé'}`)}${wordParagraph('Attributs Confluence', 'Heading1')}${wordTable(rowsData)}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr></w:body></w:document>`;
     return xml;
   }
 
-  function buildWordDocumentForRecords(records, model) {
+  function buildWordDocumentForRecords(records, diagramsByDocument) {
     if (!Array.isArray(records) || !records.length) {
       throw new Error('Aucun processus à exporter.');
     }
     if (records.length === 1) {
-      return buildWordDocument(records[0], records[0].rows, model);
+      return buildWordDocument(records[0], records[0].rows, diagramsByDocument, 1);
     }
     const pageBreak = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
-    const bodyParts = records.map(record => {
-      const documentXml = buildWordDocument(record, record.rows, model);
+    const bodyParts = records.map((record, index) => {
+      const documentXml = buildWordDocument(record, record.rows, diagramsByDocument, index + 1);
       const bodyStart = documentXml.indexOf('<w:body>') + '<w:body>'.length;
       const sectionStart = documentXml.lastIndexOf('<w:sectPr>');
       if (bodyStart < '<w:body>'.length || sectionStart < bodyStart) {
@@ -1692,7 +1801,8 @@
       return documentXml.slice(bodyStart, sectionStart);
     });
     const sectionProperties = '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr>';
-    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${bodyParts.join(pageBreak)}${sectionProperties}</w:body></w:document>`;
+    const namespaces = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"';
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${namespaces}><w:body>${bodyParts.join(pageBreak)}${sectionProperties}</w:body></w:document>`;
   }
 
   function safeExportFileName(value) {
@@ -1864,21 +1974,28 @@
     return result;
   }
 
-  function createDocxArchive(documentXml) {
+  function createDocxArchive(documentXml, images) {
     const encoder = new TextEncoder();
+    const diagramImages = Array.isArray(images) ? images : [];
+    const imageContentType = diagramImages.length
+      ? '<Default Extension="png" ContentType="image/png"/>'
+      : '';
+    const imageRelationships = diagramImages.map(image =>
+      `<Relationship Id="${xmlEscape(image.relationshipId)}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${xmlEscape(image.mediaName)}"/>`
+    ).join('');
     const entries = [
-      ['[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>'],
+      ['[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${imageContentType}<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`],
       ['_rels/.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'],
       ['word/document.xml', documentXml],
-      ['word/_rels/document.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'],
+      ['word/_rels/document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>${imageRelationships}</Relationships>`],
       ['word/styles.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:rPr><w:b/><w:sz w:val="36"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style><w:style w:type="table" w:styleId="TableGrid"><w:name w:val="Table Grid"/></w:style></w:styles>']
-    ];
+    ].concat(diagramImages.map(image => [`word/media/${image.mediaName}`, image.png]));
     const localParts = [];
     const centralParts = [];
     let offset = 0;
     entries.forEach(([fileName, content]) => {
       const name = encoder.encode(fileName);
-      const data = encoder.encode(content);
+      const data = typeof content === 'string' ? encoder.encode(content) : content;
       const checksum = crc32(data);
       const local = new Uint8Array(30 + name.length);
       const localView = new DataView(local.buffer);
@@ -1944,9 +2061,167 @@
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  function exportIdentityToWord(data) {
-    const xml = buildWordDocumentForRecords(data.records, data.model);
-    const archive = createDocxArchive(xml);
+  function getSvgImageDimensions(svgText) {
+    const svgDocument = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+    const svgRoot = svgDocument.documentElement;
+    if (!svgRoot || svgRoot.localName !== 'svg' || svgDocument.getElementsByTagName('parsererror').length) {
+      throw new Error('Le SVG du diagramme est invalide.');
+    }
+
+    const viewBox = String(svgRoot.getAttribute('viewBox') || '')
+      .trim()
+      .split(/[,\s]+/)
+      .filter(Boolean)
+      .map(Number);
+    const parseLength = value => {
+      const match = String(value || '').trim().match(/^(\d+(?:\.\d+)?)(?:px)?$/i);
+      return match ? Number(match[1]) : 0;
+    };
+    const width = viewBox.length === 4 && viewBox[2] > 0
+      ? viewBox[2]
+      : parseLength(svgRoot.getAttribute('width'));
+    const height = viewBox.length === 4 && viewBox[3] > 0
+      ? viewBox[3]
+      : parseLength(svgRoot.getAttribute('height'));
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      throw new Error('Les dimensions du SVG du diagramme sont absentes.');
+    }
+
+    svgRoot.setAttribute('width', `${width}px`);
+    svgRoot.setAttribute('height', `${height}px`);
+    return {
+      svg: new XMLSerializer().serializeToString(svgRoot),
+      width,
+      height
+    };
+  }
+
+  function svgToPng(svgText) {
+    const svg = getSvgImageDimensions(svgText);
+    const ImageConstructor = root.Image;
+    if (!ImageConstructor) throw new Error('Le décodage des images SVG est indisponible.');
+
+    return new Promise((resolve, reject) => {
+      const image = new ImageConstructor();
+      image.onload = () => {
+        try {
+          const scale = Math.min(2, 2400 / svg.width);
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(svg.width * scale));
+          canvas.height = Math.max(1, Math.round(svg.height * scale));
+          const context = canvas.getContext('2d');
+          if (!context) throw new Error('Le contexte canvas est indisponible.');
+
+          context.fillStyle = '#ffffff';
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          context.drawImage(image, 0, 0, canvas.width, canvas.height);
+          canvas.toBlob(async blob => {
+            if (!blob) {
+              reject(new Error('La conversion du diagramme en PNG a échoué.'));
+              return;
+            }
+            try {
+              resolve({
+                png: new Uint8Array(await blob.arrayBuffer()),
+                width: canvas.width,
+                height: canvas.height
+              });
+            } catch (error) {
+              reject(error);
+            }
+          }, 'image/png');
+        } catch (error) {
+          reject(error);
+        }
+      };
+      image.onerror = () => reject(new Error('Le SVG du diagramme ne peut pas être décodé.'));
+      image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg.svg)}`;
+    });
+  }
+
+  async function captureWordDiagram(record, xml, index) {
+    let container;
+    let viewer;
+    try {
+      const getViewerCtor = root.pmgCamundaGetViewerCtor;
+      const ViewerCtor = typeof getViewerCtor === 'function' ? getViewerCtor() : null;
+      if (!ViewerCtor) throw new Error('Le viewer BPMN de la Vue Camunda est indisponible.');
+
+      container = document.createElement('div');
+      container.style.position = 'absolute';
+      container.style.left = '-20000px';
+      container.style.width = '1600px';
+      container.style.height = '1000px';
+      container.style.overflow = 'hidden';
+      container.style.background = '#ffffff';
+      document.body.appendChild(container);
+
+      viewer = new ViewerCtor({ container });
+      await viewer.importXML(xml);
+      const canvas = viewer.get('canvas');
+      if (canvas && typeof canvas.zoom === 'function') canvas.zoom('fit-viewport');
+      const { svg } = await viewer.saveSVG();
+      if (typeof svg !== 'string' || !svg.trim()) {
+        throw new Error('Le viewer n’a pas retourné de SVG.');
+      }
+
+      const image = await svgToPng(svg);
+      return {
+        fileName: record.fileName,
+        mediaName: `diagramme${index}.png`,
+        relationshipId: `rId${100 + index}`,
+        index,
+        ...image
+      };
+    } catch (error) {
+      console.warn(`[ProcessIdentity] Capture du diagramme ignorée pour ${record.fileName}:`, error);
+      return null;
+    } finally {
+      if (viewer) {
+        try {
+          viewer.destroy();
+        } catch (error) {
+          console.warn(`[ProcessIdentity] Nettoyage du viewer impossible pour ${record.fileName}:`, error);
+        }
+      }
+      if (container) container.remove();
+    }
+  }
+
+  async function captureWordDiagrams(records) {
+    const documents = new Map();
+    const warnedFiles = new Set();
+    records.forEach(record => {
+      const sourceDocument = record.processEl && record.processEl.ownerDocument;
+      if (sourceDocument) {
+        if (!documents.has(sourceDocument)) documents.set(sourceDocument, record);
+      } else if (!warnedFiles.has(record.fileName)) {
+        warnedFiles.add(record.fileName);
+        console.warn(`[ProcessIdentity] Capture du diagramme ignorée pour ${record.fileName}: document BPMN indisponible.`);
+      }
+    });
+
+    const diagramsByDocument = new Map();
+    const images = [];
+    for (const [sourceDocument, record] of documents) {
+      try {
+        const xml = new XMLSerializer().serializeToString(sourceDocument);
+        const image = await captureWordDiagram(record, xml, images.length + 1);
+        if (!image) continue;
+        diagramsByDocument.set(sourceDocument, image);
+        images.push(image);
+      } catch (error) {
+        console.warn(`[ProcessIdentity] Capture du diagramme ignorée pour ${record.fileName}:`, error);
+      }
+    }
+    return { diagramsByDocument, images };
+  }
+
+  async function exportIdentityToWord(data) {
+    showMessage('Génération des diagrammes…', 'info');
+    const diagrams = await captureWordDiagrams(data.records);
+    const xml = buildWordDocumentForRecords(data.records, diagrams.diagramsByDocument);
+    const archive = createDocxArchive(xml, diagrams.images);
     const blob = new Blob([archive], {
       type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
     });
@@ -1959,7 +2234,7 @@
     downloadExport(blob, exportFileName(data.records, 'html'));
   }
 
-  function exportIdentity(format, host, exportDialog) {
+  async function exportIdentity(format, host, exportDialog) {
     if (state.exportBusy) return;
     const data = getExportData();
     if (!data.records.length) {
@@ -1975,7 +2250,7 @@
     if (exportButton) exportButton.disabled = true;
     try {
       if (format === 'docx') {
-        exportIdentityToWord(data);
+        await exportIdentityToWord(data);
         showMessage('Document Word généré localement.', 'success');
         closeAfterExport = true;
       } else if (format === 'html') {
@@ -2034,9 +2309,20 @@
     });
   }
 
+  function removeProcess(processKey) {
+    if (!state.model || state.busy || state.exportBusy) return;
+    const result = removeProcessFromModel(state.model, processKey);
+    if (!result.removed) return;
+    state.model = result.model;
+    state.errors = result.model ? result.model.errors || [] : [];
+    if (state.selectedKey === processKey || !result.model) state.selectedKey = '__all__';
+    showMessage(`« ${result.removed.name} » a été retiré du lot.`, 'success');
+    renderResults();
+  }
+
   async function importFiles(fileList) {
     const files = Array.from(fileList || []);
-    if (!files.length || state.busy) return;
+    if (!files.length || state.busy || state.exportBusy) return;
     const generation = ++state.generation;
     const accepted = [];
     const errors = [];
@@ -2069,24 +2355,46 @@
           message: result.error && result.error.message || 'Échec de lecture du fichier.'
         });
       });
+      const filesAlreadyLoaded = state.model ? state.model.files : [];
+      const uniqueEntries = [];
+      entries.forEach(entry => {
+        const alreadyLoaded = filesAlreadyLoaded.some(file =>
+          file.fileName === entry.fileName && file.content === entry.content
+        );
+        const alreadySelected = uniqueEntries.some(file =>
+          file.fileName === entry.fileName && file.content === entry.content
+        );
+        if (alreadyLoaded || alreadySelected) {
+          errors.push({
+            fileName: entry.fileName,
+            message: 'Ce fichier est déjà présent dans le lot; le doublon a été ignoré.'
+          });
+          return;
+        }
+        uniqueEntries.push(entry);
+      });
       let model;
-      if (entries.length) {
+      if (uniqueEntries.length) {
         try {
-          model = parseImportEntries(entries);
+          model = parseImportEntries(uniqueEntries, state.model ? state.model.nextFileIndex : 0);
         } catch (error) {
           errors.push({ fileName: 'Lot importé', message: error.message || String(error) });
         }
       }
       if (generation !== state.generation) return;
       if (model) {
-        model.errors = errors.concat(model.errors);
-        state.model = model;
-        state.errors = model.errors;
-        state.selectedKey = '__all__';
-        showMessage(`${model.files.length} fichier(s) BPMN analysé(s), ${model.processes.length} processus détecté(s).`, 'success');
+        const nextModel = state.model ? mergeImportModels(state.model, model) : model;
+        nextModel.errors = (nextModel.errors || []).concat(errors);
+        state.model = nextModel;
+        state.errors = nextModel.errors;
+        if (!nextModel.processes.some(record => record.key === state.selectedKey)) state.selectedKey = '__all__';
+        showMessage(`${model.files.length} nouveau(x) fichier(s) BPMN ajouté(s), ${nextModel.processes.length} processus au total.`, 'success');
       } else {
-        state.errors = errors;
-        showMessage('Aucun processus n’a pu être importé. Consultez les détails ci-dessous.', 'error');
+        state.errors = (state.model ? state.model.errors || [] : []).concat(errors);
+        if (state.model) state.model.errors = state.errors;
+        showMessage(state.model
+          ? 'Aucun nouveau processus n’a été ajouté. Le lot existant est conservé.'
+          : 'Aucun processus n’a pu être importé. Consultez les détails ci-dessous.', 'error');
       }
       renderResults();
     } catch (error) {
@@ -2176,6 +2484,9 @@
     setCellValue,
     configureThirdPartySystemMappings,
     parseImportEntries,
+    mergeImportModels,
+    removeProcessFromModel,
+    identityFieldText,
     computeMetrics,
     xmlEscape,
     createDocxArchive,
