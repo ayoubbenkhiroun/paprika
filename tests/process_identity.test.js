@@ -4,6 +4,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   buildRelations,
+  buildProcessHierarchy,
+  calculateIdentityCompletion,
+  processClassification,
   makeIdentityRows,
   ATTRIBUTE_DEFINITIONS,
   setCellValue,
@@ -188,6 +191,76 @@ test('buildRelations marks duplicate process IDs ambiguous and bounds cycles', (
   assert.equal(duplicateOne.isRoot, false);
   assert.equal(result.roots.some(record => record.key === 'cycle-a'), false);
   assert.equal(result.maxDepth, 3);
+});
+
+test('buildProcessHierarchy repeats shared processes per branch and stops circular branches', () => {
+  const firstParent = makeImportRecord({
+    key: 'parent-1', fileIndex: 0, fileName: 'parent-1.bpmn',
+    id: 'P1', name: 'Premier parent', calls: [{ calledElement: 'SHARED' }]
+  });
+  const secondParent = makeImportRecord({
+    key: 'parent-2', fileIndex: 1, fileName: 'parent-2.bpmn',
+    id: 'P2', name: 'Deuxième parent', calls: [{ calledElement: 'SHARED' }]
+  });
+  const shared = makeImportRecord({
+    key: 'shared', fileIndex: 2, fileName: 'shared.bpmn',
+    id: 'SHARED', name: 'Processus partagé'
+  });
+  const cycleA = makeImportRecord({
+    key: 'cycle-a', fileIndex: 3, fileName: 'cycle-a.bpmn',
+    id: 'CYCLE_A', name: 'Cycle A', calls: [{ calledElement: 'CYCLE_B' }]
+  });
+  const cycleB = makeImportRecord({
+    key: 'cycle-b', fileIndex: 4, fileName: 'cycle-b.bpmn',
+    id: 'CYCLE_B', name: 'Cycle B', calls: [{ calledElement: 'CYCLE_A' }]
+  });
+  const processes = [firstParent, secondParent, shared, cycleA, cycleB];
+  const relations = buildRelations(processes);
+  const tree = buildProcessHierarchy({ processes, roots: relations.roots });
+
+  assert.deepEqual(tree.slice(0, 2).map(node => node.record.key), ['parent-1', 'parent-2']);
+  assert.equal(tree[0].children[0].record.key, 'shared');
+  assert.equal(tree[1].children[0].record.key, 'shared');
+  assert.equal(tree[2].record.key, 'cycle-a');
+  assert.equal(tree[2].children[0].children[0].cycle, true);
+});
+
+test('calculateIdentityCompletion excludes technical absence messages from populated fields', () => {
+  const rows = ATTRIBUTE_DEFINITIONS.map(definition => ({
+    key: definition.key,
+    value: '',
+    status: 'À compléter'
+  }));
+  rows[0] = { ...rows[0], value: 'Saisie manuelle', status: 'Modifié manuellement' };
+  rows[1] = { ...rows[1], value: 'Extrait', status: 'Extrait automatiquement' };
+  rows[2] = { ...rows[2], value: 'Proposition', status: 'Déduit — à valider' };
+  rows[10] = { ...rows[10], value: ['Aucun processus père identifié dans les fichiers importés'], status: 'Déduit — à valider' };
+  rows[11] = { ...rows[11], value: ['CHILD (fichier non importé)'], status: 'Déduit — à valider' };
+  rows[13] = { ...rows[13], value: '', status: 'Non applicable' };
+
+  assert.deepEqual(calculateIdentityCompletion({ rows }), {
+    filled: 3,
+    total: ATTRIBUTE_DEFINITIONS.length,
+    extracted: 1,
+    toValidate: 1,
+    toComplete: ATTRIBUTE_DEFINITIONS.length - 4
+  });
+});
+
+test('processClassification does not treat inferred business types as confirmed LP or SP', () => {
+  const inferredRoot = {
+    isRoot: true,
+    parents: [],
+    rows: [{ key: 'processType', value: 'Processus Principal', status: 'Déduit — à valider' }]
+  };
+  const extractedSubprocess = {
+    isRoot: false,
+    parents: [{}],
+    rows: [{ key: 'processType', value: 'Sous-processus', status: 'Extrait automatiquement' }]
+  };
+
+  assert.deepEqual(processClassification(inferredRoot), { label: 'Racine', kind: 'technical' });
+  assert.deepEqual(processClassification(extractedSubprocess), { label: 'SP', kind: 'sp' });
 });
 
 test('setCellValue marks manual edits and returns to the extracted status', () => {

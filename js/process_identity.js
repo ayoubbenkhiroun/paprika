@@ -39,7 +39,17 @@
     busy: false,
     exportBusy: false,
     generation: 0,
-    initialized: false
+    initialized: false,
+    expandedKeys: new Set(),
+    navigationHistory: [],
+    viewer: null,
+    viewerContainer: null,
+    viewerProcessKey: null,
+    viewerFailedKey: null,
+    viewerResizeObserver: null,
+    viewerResizeFallback: null,
+    viewerRequest: 0,
+    viewerQueue: Promise.resolve()
   };
 
   function localName(node) {
@@ -1450,28 +1460,426 @@
     return `<div class="pi-notice pi-notice--error" role="alert"><strong>Import partiel : ${errors.length} fichier(s) ignoré(s)</strong><ul>${errors.map(error => `<li><strong>${escapeHtml(error.fileName)}</strong> : ${escapeHtml(error.message)}</li>`).join('')}</ul></div>`;
   }
 
-  function processOptionLabel(record) {
-    const role = record.isShared ? 'partagé' : record.parents.length ? 'appelé' : record.isRoot ? 'racine détectée' : 'rôle indéterminé';
-    return `${record.name} — ${record.id || 'ID absent'} (${role}; ${record.fileName})`;
+  function processClassification(record) {
+    const row = (record.rows || []).find(item => item.key === 'processType');
+    const type = String(row && row.value || '').trim().toLocaleLowerCase('fr');
+    const confirmed = row && ['Extrait automatiquement', 'Modifié manuellement'].includes(row.status);
+    if (confirmed && type === 'processus principal') return { label: 'LP', kind: 'lp' };
+    if (confirmed && type === 'sous-processus') return { label: 'SP', kind: 'sp' };
+    if (record.isRoot) return { label: 'Racine', kind: 'technical' };
+    if (record.parents && record.parents.length) return { label: 'Appelé', kind: 'technical' };
+    return { label: 'Rôle indéterminé', kind: 'technical' };
   }
 
-  function renderProcessSummary(record) {
-    const rootLabel = record.isShared ? 'Processus partagé'
-      : record.parents.length ? 'Processus appelé'
-        : record.isRoot ? 'Racine détectée dans le lot' : 'Rôle non déterminé';
-    const platform = record.platform || 'Non renseignée';
-    const version = record.versionTag || 'Non renseignée';
-    return `<div class="pi-process-ident"><div><span>Processus</span><strong>${escapeHtml(record.name)}</strong></div><div><span>ID technique</span><strong>${escapeHtml(record.id || 'Non renseigné')}</strong></div><div><span>Fichier source</span><strong>${escapeHtml(record.fileName)}</strong></div><div><span>Version métier</span><strong>${escapeHtml(version)}</strong></div><div><span>Plateforme</span><strong>${escapeHtml(platform)}</strong></div><div><span>Rôle dans le lot</span><strong>${escapeHtml(rootLabel)}</strong></div><div><span>Exécutable</span><strong>${record.isExecutable ? 'Oui' : 'Non / non déclaré'}</strong></div></div>`;
+  function hasMeaningfulIdentityValue(row) {
+    const values = Array.isArray(row.value) ? row.value : [row.value];
+    return values.some(value => {
+      const text = String(value == null ? '' : value).trim();
+      if (!text) return false;
+      return !/^Aucun processus (?:père|fils) identifié(?:\s|$)/i.test(text)
+        && !/\((?:fichier non importé|référence ambiguë|expression dynamique)\)/i.test(text);
+    });
   }
 
-  function renderProcessList(model) {
-    return `<div class="pi-process-list"><h3>Processus du lot</h3>${model.processes.map(record => `<div class="pi-process-list-item"><span>${escapeHtml(record.isShared ? 'Partagé' : record.parents.length ? 'Appelé' : record.isRoot ? 'Racine détectée' : 'À vérifier')}</span><strong>${escapeHtml(record.name)}</strong><code>${escapeHtml(record.id || 'ID absent')}</code><small>${escapeHtml(record.fileName)}</small><button type="button" class="btn-ghost pi-process-remove" data-remove-process="${escapeHtml(record.key)}" aria-label="Retirer ${escapeHtml(record.name)} du lot">Retirer</button></div>`).join('')}</div>`;
+  function calculateIdentityCompletion(record) {
+    const rows = Array.isArray(record && record.rows) ? record.rows : [];
+    const filledRows = rows.filter(hasMeaningfulIdentityValue);
+    return {
+      filled: filledRows.length,
+      total: rows.length || ATTRIBUTE_DEFINITIONS.length,
+      extracted: rows.filter(row => row.status === 'Extrait automatiquement' && hasMeaningfulIdentityValue(row)).length,
+      toValidate: rows.filter(row => row.status === 'Déduit — à valider' && hasMeaningfulIdentityValue(row)).length,
+      toComplete: rows.filter(row => row.status !== 'Non applicable'
+        && (row.status === 'À compléter' || !hasMeaningfulIdentityValue(row))).length
+    };
+  }
+
+  function buildProcessHierarchy(model) {
+    const records = model && Array.isArray(model.processes) ? model.processes : [];
+    const recordKeys = new Set(records.map(record => record.key));
+    const roots = (model.roots || []).filter(record => recordKeys.has(record.key));
+    const represented = new Set();
+    function buildNode(record, branch) {
+      represented.add(record.key);
+      if (branch.has(record.key)) return { record, cycle: true, children: [] };
+      const nextBranch = new Set(branch);
+      nextBranch.add(record.key);
+      return {
+        record,
+        cycle: false,
+        children: (record.children || []).map(child => buildNode(child, nextBranch))
+      };
+    }
+    const tree = roots.map(record => buildNode(record, new Set()));
+    records.forEach(record => {
+      if (!represented.has(record.key)) tree.push(buildNode(record, new Set()));
+    });
+    return tree;
+  }
+
+  function getProcessLevel(model, selectedRecord) {
+    const queue = (model.roots || []).map(record => ({ record, level: 1 }));
+    const visited = new Set();
+    while (queue.length) {
+      const current = queue.shift();
+      if (current.record.key === selectedRecord.key) return current.level;
+      if (visited.has(current.record.key)) continue;
+      visited.add(current.record.key);
+      (current.record.children || []).forEach(child => queue.push({
+        record: child,
+        level: current.level + 1
+      }));
+    }
+    return 1;
+  }
+
+  function renderCompletionBadge(record) {
+    const completion = calculateIdentityCompletion(record);
+    const title = `${completion.filled} renseignés · ${completion.extracted} extraits automatiquement · ${completion.toValidate} à valider · ${completion.toComplete} à compléter`;
+    return `<span class="pi-tree-completion" data-tree-completion="${escapeHtml(record.key)}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">${completion.filled}/${completion.total}</span>`;
+  }
+
+  function renderProcessTreeNode(node, selectedKey, depth) {
+    const record = node.record;
+    const hasChildren = node.children.length > 0 && !node.cycle;
+    const expanded = hasChildren && state.expandedKeys.has(record.key);
+    const classification = processClassification(record);
+    const warnings = (record.ambiguousReferences || []).length
+      + (record.ambiguousParentReferences || []).length
+      + (record.missingReferences || []).length
+      + (record.calls || []).filter(call => call.status === 'dynamic').length;
+    const warning = warnings
+      ? `<span class="pi-tree-warning" title="Référence manquante, ambiguë ou dynamique">!</span>`
+      : '';
+    const cycle = node.cycle
+      ? '<span class="pi-tree-cycle" title="Dépendance circulaire détectée">↻</span>' : '';
+    const children = hasChildren
+      ? `<ul class="pi-process-tree__children"${expanded ? '' : ' hidden'}>${node.children.map(child => renderProcessTreeNode(child, selectedKey, depth + 1)).join('')}</ul>`
+      : '';
+    const cycleNotice = node.cycle
+      ? '<span class="pi-tree-cycle-note">Boucle vers un processus déjà présent dans cette branche.</span>' : '';
+    return `<li class="pi-process-tree__node${node.cycle ? ' is-cycle' : ''}" data-process-node="${escapeHtml(record.key)}">
+      <div class="pi-process-tree__row${record.key === selectedKey ? ' is-selected' : ''}" style="--pi-tree-depth:${depth}">
+        <button type="button" class="pi-tree-toggle" data-tree-toggle="${escapeHtml(record.key)}" aria-label="${expanded ? 'Réduire' : 'Développer'} ${escapeHtml(record.name)}" aria-expanded="${expanded}"${hasChildren ? '' : ' disabled'}>${hasChildren ? (expanded ? '−' : '+') : '·'}</button>
+        <button type="button" class="pi-tree-select" data-tree-select="${escapeHtml(record.key)}" title="${escapeHtml(`${record.name} · ${record.id || 'ID absent'} · ${record.fileName}`)}" aria-current="${record.key === selectedKey ? 'true' : 'false'}">
+          <span class="pi-tree-role pi-tree-role--${classification.kind}" data-tree-role="${escapeHtml(record.key)}">${escapeHtml(classification.label)}</span>
+          <span class="pi-tree-name">${escapeHtml(record.name)}</span>
+          ${record.isShared ? '<span class="pi-tree-shared" title="Appelé par plusieurs processus">Partagé</span>' : ''}
+          ${renderCompletionBadge(record)}${warning}${cycle}
+        </button>
+        <button type="button" class="pi-tree-remove" data-remove-process="${escapeHtml(record.key)}" aria-label="Retirer ${escapeHtml(record.name)} du lot" title="Retirer du lot">×</button>
+      </div>${cycleNotice}${children}
+    </li>`;
+  }
+
+  function renderMissingProcesses(model) {
+    const missingIds = uniqueExact(model.processes.flatMap(record =>
+      (record.missingReferences || []).map(reference => reference.calledElement)
+    ));
+    if (!missingIds.length) return '';
+    return `<section class="pi-missing-processes" aria-labelledby="piMissingProcessesTitle">
+      <h4 id="piMissingProcessesTitle">SP appelés mais non chargés <span>${missingIds.length}</span></h4>
+      <ul>${missingIds.map(id => `<li><code>${escapeHtml(id)}</code></li>`).join('')}</ul>
+      <button type="button" class="btn-ghost" data-add-bpmn-files>Ajouter des fichiers BPMN</button>
+    </section>`;
+  }
+
+  function renderProcessWorkspace(model, selectedRecord) {
+    const tree = buildProcessHierarchy(model);
+    const missingCount = uniqueExact(model.processes.flatMap(record =>
+      (record.missingReferences || []).map(reference => reference.calledElement)
+    )).length;
+    const confirmedMainCount = model.processes.filter(record =>
+      processClassification(record).label === 'LP'
+    ).length;
+    const treeHasCycle = nodes => nodes.some(node => node.cycle || treeHasCycle(node.children));
+    const hasCycles = treeHasCycle(tree);
+    const selected = selectedRecord || null;
+    const file = selected && model.files.find(item => item.fileIndex === selected.fileIndex);
+    const level = selected ? getProcessLevel(model, selected) : 0;
+    const viewerTitle = selected ? escapeHtml(selected.name) : 'Aucun processus sélectionné';
+    const viewerDetails = selected
+      ? `<span>ID : ${escapeHtml(selected.id || 'Non renseigné')}</span><span>Fichier : ${escapeHtml(selected.fileName)}</span><span>Niveau : ${level || 'indéterminé'}</span>`
+      : '<span>Sélectionnez un processus dans l’arbre pour afficher son diagramme BPMN.</span>';
+    const backDisabled = state.navigationHistory.length === 0;
+    const globalActive = !selected;
+    const warningMessages = [
+      model.processes.some(record => (record.ambiguousReferences || []).length || (record.ambiguousParentReferences || []).length)
+        ? '<p class="pi-tree-notice pi-tree-notice--warning">Des références ambiguës sont conservées sans sélection automatique.</p>' : '',
+      hasCycles
+        ? '<p class="pi-tree-notice pi-tree-notice--warning">Une ou plusieurs dépendances circulaires ont été détectées; leur parcours est interrompu dans l’arbre.</p>' : ''
+    ].join('');
+    return `<section class="pi-process-workspace" aria-label="Navigation et visualisation des processus">
+      <section class="pi-viewer-panel" aria-label="Diagramme BPMN du processus sélectionné">
+        <header class="pi-viewer-header">
+          <div class="pi-viewer-heading"><h3>${viewerTitle}</h3>${viewerDetails}</div>
+          <div class="pi-viewer-controls" role="toolbar" aria-label="Contrôles du diagramme">
+            <button type="button" class="btn-ghost" data-viewer-back${backDisabled ? ' disabled' : ''} title="Retour au processus précédent">Retour</button>
+            <button type="button" class="btn-ghost" data-viewer-zoom="out" aria-label="Zoom arrière" title="Zoom arrière">−</button>
+            <button type="button" class="btn-ghost" data-viewer-zoom="in" aria-label="Zoom avant" title="Zoom avant">+</button>
+            <button type="button" class="btn-ghost" data-viewer-zoom="fit" title="Ajuster à la zone">Ajuster</button>
+            <button type="button" class="btn-ghost" data-viewer-zoom="reset" title="Réinitialiser le zoom">100 %</button>
+            <button type="button" class="btn-ghost" data-viewer-fullscreen title="Plein écran">Plein écran</button>
+          </div>
+        </header>
+        <div class="pi-viewer-surface" id="piViewerSurface">
+          <div class="pi-viewer-canvas" id="piViewerCanvas"></div>
+          <div class="pi-viewer-placeholder${globalActive ? '' : ' is-hidden'}" data-viewer-placeholder role="status">
+            ${globalActive ? 'Sélectionnez un processus dans l’arbre pour afficher son diagramme.' : ''}
+          </div>
+        </div>
+      </section>
+      <aside class="pi-process-tree-panel" aria-label="Arbre des processus">
+        <header class="pi-tree-header"><div><h3>Processus</h3><span>${model.processes.length} processus importé(s)</span></div></header>
+        <div class="pi-tree-stats">
+          <div><strong data-tree-stat="confirmedMainCount">${confirmedMainCount}</strong><span>LP confirmés</span></div>
+          <div><strong data-tree-stat="rootCount">${model.roots.length}</strong><span>Racines détectées</span></div>
+          <div><strong data-tree-stat="missingCount">${missingCount}</strong><span>Appels non chargés</span></div>
+        </div>
+        <div class="pi-tree-actions">
+          <button type="button" class="btn-ghost" data-tree-expand-all>Tout développer</button>
+          <button type="button" class="btn-ghost" data-tree-collapse-all>Tout réduire</button>
+        </div>
+        ${warningMessages}
+        <nav class="pi-process-tree-nav" aria-label="Processus importés">
+          <button type="button" class="pi-tree-global${globalActive ? ' is-selected' : ''}" data-tree-select="__all__" aria-current="${globalActive ? 'true' : 'false'}">Vue globale du lot</button>
+          <ul class="pi-process-tree">${tree.map(node => renderProcessTreeNode(node, selectedRecord ? selectedRecord.key : '__all__', 0)).join('')}</ul>
+        </nav>
+        ${renderMissingProcesses(model)}
+      </aside>
+    </section>`;
+  }
+
+  function setViewerMessage(message) {
+    const placeholder = state.viewerContainer
+      && state.viewerContainer.parentNode
+      && state.viewerContainer.parentNode.querySelector('[data-viewer-placeholder]');
+    if (!placeholder) return;
+    placeholder.textContent = message;
+    placeholder.classList.remove('is-hidden');
+  }
+
+  function hideViewerMessage() {
+    const placeholder = state.viewerContainer
+      && state.viewerContainer.parentNode
+      && state.viewerContainer.parentNode.querySelector('[data-viewer-placeholder]');
+    if (placeholder) placeholder.classList.add('is-hidden');
+  }
+
+  function destroyIdentityViewer() {
+    state.viewerRequest++;
+    state.viewerProcessKey = null;
+    state.viewerFailedKey = null;
+    state.viewerContainer = null;
+    if (state.viewerResizeObserver) {
+      state.viewerResizeObserver.disconnect();
+      state.viewerResizeObserver = null;
+    }
+    if (state.viewerResizeFallback && typeof root.removeEventListener === 'function') {
+      root.removeEventListener('resize', state.viewerResizeFallback);
+      state.viewerResizeFallback = null;
+    }
+    if (!state.viewer) return;
+    try {
+      state.viewer.destroy();
+    } catch (error) {
+      console.warn('[ProcessIdentity] Échec du nettoyage du viewer BPMN.', error.message || String(error));
+    }
+    state.viewer = null;
+  }
+
+  function observeViewerResize(viewer) {
+    const resizeCanvas = () => {
+      if (state.viewer !== viewer) return;
+      try {
+        viewer.get('canvas').resized();
+      } catch (error) {
+        console.warn('[ProcessIdentity] Impossible de redimensionner le viewer BPMN.', error.message || String(error));
+      }
+    };
+    if (typeof root.ResizeObserver === 'function') {
+      state.viewerResizeObserver = new root.ResizeObserver(resizeCanvas);
+      state.viewerResizeObserver.observe(state.viewerContainer);
+    } else if (typeof root.addEventListener === 'function') {
+      state.viewerResizeFallback = resizeCanvas;
+      root.addEventListener('resize', resizeCanvas);
+    }
+  }
+
+  function findDiagramId(xml, record) {
+    if (typeof DOMParser !== 'function') throw new Error('Analyseur XML indisponible pour le diagramme.');
+    const xmlDoc = new DOMParser().parseFromString(xml, 'application/xml');
+    const parserError = xmlDoc.getElementsByTagName('parsererror')[0];
+    if (parserError) throw new Error('Le XML BPMN du diagramme est invalide.');
+    const diagrams = descendants(xmlDoc.documentElement)
+      .filter(node => localName(node) === 'bpmndiagram');
+    if (!diagrams.length) throw new Error('Aucun diagramme BPMN DI n’est défini dans ce fichier.');
+
+    const diagramPlane = diagram => descendants(diagram)
+      .find(node => localName(node) === 'bpmnplane');
+    const matching = diagrams.filter(diagram => {
+      const plane = diagramPlane(diagram);
+      return plane && getAttr(plane, 'bpmnElement') === record.id;
+    });
+    if (matching.length === 1) return getAttr(matching[0], 'id') || null;
+    if (matching.length > 1) throw new Error('Plusieurs diagrammes BPMN DI correspondent à ce processus.');
+
+    const processRef = new Set(
+      descendants(xmlDoc.documentElement)
+        .filter(node => localName(node) === 'participant'
+          && getAttr(node, 'processRef') === record.id)
+        .map(participant => {
+          let parent = participant.parentNode;
+          while (parent && localName(parent) !== 'collaboration') parent = parent.parentNode;
+          return parent && getAttr(parent, 'id');
+        })
+        .filter(Boolean)
+    );
+    const collaborationMatches = diagrams.filter(diagram => {
+      const plane = diagramPlane(diagram);
+      return plane && processRef.has(getAttr(plane, 'bpmnElement'));
+    });
+    if (collaborationMatches.length === 1) return getAttr(collaborationMatches[0], 'id') || null;
+    if (diagrams.length === 1) return getAttr(diagrams[0], 'id') || null;
+    throw new Error('Aucun diagramme BPMN DI unique n’est associé à ce processus.');
+  }
+
+  function navigateToCalledProcess(call, caller) {
+    if (!call) return;
+    if (call.status === 'resolved' && call.target) {
+      (function expandAncestors(record, visited) {
+        if (!record || visited.has(record.key)) return;
+        visited.add(record.key);
+        (record.parents || []).forEach(parent => {
+          state.expandedKeys.add(parent.key);
+          expandAncestors(parent, visited);
+        });
+      })(call.target, new Set());
+      selectProcess(call.target.key, true);
+      return;
+    }
+    if (call.status === 'missing') {
+      showMessage(`Le processus « ${call.calledElement} » n’est pas chargé. Ajoutez son fichier BPMN pour l’afficher.`, 'info');
+      return;
+    }
+    if (call.status === 'ambiguous') {
+      showMessage(`La référence « ${call.calledElement} » correspond à plusieurs processus importés; aucun n’a été sélectionné.`, 'error');
+      return;
+    }
+    if (call.status === 'dynamic') {
+      showMessage(`La référence « ${call.calledElement} » est dynamique et ne peut pas être résolue automatiquement.`, 'info');
+      return;
+    }
+    if (caller) showMessage('Cette Call Activity ne référence pas de processus résolu.', 'info');
+  }
+
+  function bindViewerCallNavigation(viewer) {
+    const eventBus = viewer.get('eventBus');
+    eventBus.on('element.dblclick', event => {
+      const businessObject = event && event.element && event.element.businessObject;
+      if (!businessObject || localName({ localName: businessObject.$type }) !== 'callactivity') return;
+      const current = selectedRecord();
+      if (!current) return;
+      const call = current.calls.find(item =>
+        (item.activityId && item.activityId === businessObject.id)
+        || (item.calledElement && item.calledElement === businessObject.calledElement)
+      );
+      navigateToCalledProcess(call, current);
+    });
+  }
+
+  function loadSelectedProcessDiagram(record) {
+    const request = ++state.viewerRequest;
+    if (!record) {
+      state.viewerProcessKey = null;
+      state.viewerFailedKey = null;
+      state.viewerQueue = state.viewerQueue.catch(() => {}).then(() => {
+        if (request !== state.viewerRequest) return;
+        if (state.viewer) {
+          try {
+            state.viewer.clear();
+          } catch (error) {
+            console.warn('[ProcessIdentity] Impossible de vider le viewer BPMN.', error.message || String(error));
+          }
+        }
+        setViewerMessage('Sélectionnez un processus dans l’arbre pour afficher son diagramme.');
+      });
+      return;
+    }
+    if (!state.viewerContainer) return;
+    if (state.viewer && state.viewerProcessKey === record.key) {
+      hideViewerMessage();
+      return;
+    }
+    if (state.viewerFailedKey === record.key) return;
+    const file = state.model && state.model.files.find(item => item.fileIndex === record.fileIndex);
+    if (!file || !file.content) {
+      state.viewerFailedKey = record.key;
+      setViewerMessage('Le XML du fichier BPMN n’est plus disponible en mémoire.');
+      return;
+    }
+    const ViewerCtor = typeof root.pmgCamundaGetViewerCtor === 'function'
+      ? root.pmgCamundaGetViewerCtor()
+      : null;
+    if (!ViewerCtor) {
+      state.viewerFailedKey = record.key;
+      setViewerMessage('Le visualiseur BPMN du module PMG est indisponible.');
+      return;
+    }
+    state.viewerFailedKey = null;
+    setViewerMessage('Chargement du diagramme BPMN…');
+    state.viewerQueue = state.viewerQueue.catch(() => {}).then(async () => {
+      if (request !== state.viewerRequest || !state.viewerContainer) return;
+      try {
+        const diagramId = findDiagramId(file.content, record);
+        if (!state.viewer) {
+          state.viewer = new ViewerCtor({ container: state.viewerContainer });
+          observeViewerResize(state.viewer);
+          bindViewerCallNavigation(state.viewer);
+        }
+        await state.viewer.importXML(file.content, diagramId || undefined);
+        if (request !== state.viewerRequest) return;
+        state.viewerProcessKey = record.key;
+        state.viewerFailedKey = null;
+        state.viewer.get('canvas').zoom('fit-viewport');
+        hideViewerMessage();
+      } catch (error) {
+        if (request !== state.viewerRequest) return;
+        state.viewerProcessKey = null;
+        state.viewerFailedKey = record.key;
+        try {
+          if (state.viewer) state.viewer.clear();
+        } catch (clearError) {
+          console.warn('[ProcessIdentity] Nettoyage du diagramme en erreur impossible.', clearError.message || String(clearError));
+        }
+        setViewerMessage(`Diagramme indisponible : ${error.message || String(error)}`);
+        console.warn(`[ProcessIdentity] Échec d’affichage BPMN pour ${record.fileName}.`, error.message || String(error));
+      }
+    });
+  }
+
+  function selectProcess(processKey, rememberCurrent) {
+    if (!state.model || (processKey !== '__all__'
+      && !state.model.processes.some(record => record.key === processKey))) return;
+    if (state.viewerFailedKey === processKey) state.viewerFailedKey = null;
+    if (rememberCurrent !== false && state.selectedKey !== processKey && state.selectedKey !== '__all__') {
+      state.navigationHistory.push(state.selectedKey);
+    }
+    state.selectedKey = processKey;
+    renderResults();
+    if (processKey !== '__all__') {
+      const selectedNode = document.querySelector(`[data-process-node="${processKey}"]`);
+      if (selectedNode && typeof selectedNode.scrollIntoView === 'function') {
+        selectedNode.scrollIntoView({ block: 'nearest' });
+      }
+    }
   }
 
   function renderResults() {
     const host = document.getElementById('processIdentityResults');
     if (!host) return;
     if (!state.model) {
+      destroyIdentityViewer();
       host.innerHTML = `${renderErrors(state.errors)}<div class="pi-empty-state"><strong>Aucun processus chargé</strong><span>Importez un ou plusieurs fichiers BPMN pour générer les fiches d’identité.</span></div>`;
       return;
     }
@@ -1480,45 +1888,48 @@
     const selectedRecord = state.selectedKey === '__all__' ? null : model.processes.find(record => record.key === state.selectedKey);
     const metric = computeMetrics(model, selectedRecord);
     const files = model.files.map(file => `<li>${escapeHtml(file.fileName)} <span>${(file.size / (1024 * 1024)).toFixed(2)} Mo</span></li>`).join('');
-    const processOptions = model.processes.map(record =>
-      `<option value="${escapeHtml(record.key)}" ${record.key === state.selectedKey ? 'selected' : ''}>${escapeHtml(processOptionLabel(record))}</option>`
-    ).join('');
     const metrics = [
       renderMetric('Fichiers BPMN importés', metric.fileCount, '', 'fileCount'),
-      renderMetric('Processus détectés', metric.processCount, '', 'processCount'),
-      renderMetric('Processus pères', metric.parentCount, '', 'parentCount'),
-      renderMetric('Processus fils directs', metric.childCount, '', 'childCount'),
       renderMetric('Prérequis retenus pour la fiche', metric.inputCount, '', 'inputCount'),
       renderMetric('Paramètres de sortie retenus', metric.outputCount, '', 'outputCount'),
-      renderMetric('Variables à valider', metric.variableReviewCount, '', 'variableReviewCount'),
-      renderMetric('Intervenants distincts', metric.participantCount, '', 'participantCount'),
-      renderMetric('Systèmes tiers identifiés', metric.thirdPartySystemCount, '', 'thirdPartySystemCount'),
-      renderMetric('Attributs extraits automatiquement', metric.extractedCount, '', 'extractedCount'),
       renderMetric('Attributs à compléter / valider', metric.incompleteCount, '', 'incompleteCount')
-    ].join('');
-    const technicalMetrics = [
-      renderMetric('Input Mappings détectés', metric.inputMappingCount, 'Occurrences du BPMN', 'inputMappingCount'),
-      renderMetric('Targets d’inputs distincts', metric.distinctInputMappingCount, '', 'distinctInputMappingCount'),
-      renderMetric('Output Mappings détectés', metric.outputMappingCount, 'Occurrences du BPMN', 'outputMappingCount'),
-      renderMetric('Targets d’outputs distincts', metric.distinctOutputMappingCount, '', 'distinctOutputMappingCount'),
-      renderMetric('Activités', metric.activityCount, '', 'activityCount'),
-      renderMetric('User Tasks', metric.userTaskCount, '', 'userTaskCount'),
-      renderMetric('Service Tasks', metric.serviceTaskCount, '', 'serviceTaskCount'),
-      renderMetric('Call Activities', metric.callActivityCount, '', 'callActivityCount'),
-      renderMetric('Racines détectées', metric.rootCount, 'Rôle technique du lot, pas une qualification métier', 'rootCount'),
-      renderMetric('Gateways', metric.gatewayCount, '', 'gatewayCount'),
-      renderMetric('Événements', metric.eventCount, '', 'eventCount'),
-      renderMetric('Processus appelés absents', metric.missingCount, '', 'missingCount'),
-      renderMetric('Profondeur maximale', metric.maxDepth, '', 'maxDepth')
     ].join('');
     const fileWarnings = model.duplicateIds.length
       ? `<div class="pi-notice pi-notice--warning"><strong>IDs de processus dupliqués entre fichiers</strong><ul>${model.duplicateIds.map(item => `<li><code>${escapeHtml(item.id)}</code> : ${item.records.map(record => escapeHtml(record.fileName)).join(', ')}. Les références à cet ID sont marquées ambiguës.</li>`).join('')}</ul></div>`
       : '';
     const identity = selectedRecord
-      ? `${renderProcessSummary(selectedRecord)}<div class="pi-section-heading"><div><h3>Fiche d’identité Confluence</h3><p>Les propositions déduites restent à valider. Les modifications sont conservées en mémoire pour chaque processus.</p></div><div class="pi-actions"><button type="button" class="btn-ghost" id="processIdentityCopy">Copier la fiche</button><button type="button" class="btn-ghost pi-process-remove" data-remove-process="${escapeHtml(selectedRecord.key)}">Retirer ce processus</button><button type="button" class="btn-primary" id="processIdentityExport"><span aria-hidden="true">↓</span> Exporter la fiche</button></div></div>${renderRows(selectedRecord)}`
-      : `<div class="pi-global-note"><div><strong>Vue globale du lot</strong><span>Sélectionnez un processus pour afficher et modifier sa fiche Confluence. Le tableau global ci-dessous distingue les racines détectées des processus appelés.</span></div><button type="button" class="btn-primary" id="processIdentityExport"><span aria-hidden="true">↓</span> Exporter la fiche</button></div>${renderProcessList(model)}`;
-    host.innerHTML = `${renderErrors(state.errors)}${fileWarnings}<section class="pi-loaded-files"><div><strong>${model.files.length} fichier(s) chargé(s)</strong><ul>${files}</ul></div><label for="processIdentitySelect">Processus à documenter<select id="processIdentitySelect"><option value="__all__" ${state.selectedKey === '__all__' ? 'selected' : ''}>Vue globale du lot</option>${processOptions}</select></label><button type="button" class="btn-ghost" id="processIdentityAddFiles">Ajouter des fichiers BPMN</button></section><section class="pi-dashboard"><h3>Synthèse ${selectedRecord ? 'du processus sélectionné' : 'du lot importé'}</h3><div class="pi-kpi-grid">${metrics}</div><details class="pi-technical-kpis"><summary>Indicateurs techniques complémentaires</summary><div class="pi-kpi-grid">${technicalMetrics}</div></details></section>${identity}${renderExportModal()}`;
+      ? `<div class="pi-section-heading"><div><h3>Fiche d’identité Confluence</h3><p>Les propositions déduites restent à valider. Les modifications sont conservées en mémoire pour chaque processus.</p></div><div class="pi-actions"><button type="button" class="btn-ghost" id="processIdentityCopy">Copier la fiche</button><button type="button" class="btn-ghost pi-process-remove" data-remove-process="${escapeHtml(selectedRecord.key)}">Retirer ce processus</button><button type="button" class="btn-primary" id="processIdentityExport"><span aria-hidden="true">↓</span> Exporter la fiche</button></div></div>${renderRows(selectedRecord)}`
+      : `<div class="pi-global-note"><div><strong>Vue globale du lot</strong><span>La synthèse et l’export du lot restent disponibles. Sélectionnez un processus dans l’arbre pour afficher et modifier sa fiche Confluence.</span></div><button type="button" class="btn-primary" id="processIdentityExport"><span aria-hidden="true">↓</span> Exporter la fiche</button></div>`;
+    const existingViewerContainer = state.viewerContainer
+      || host.querySelector('#piViewerCanvas');
+    if (existingViewerContainer && existingViewerContainer.parentNode) {
+      existingViewerContainer.parentNode.removeChild(existingViewerContainer);
+    }
+    host.innerHTML = `${renderErrors(state.errors)}${fileWarnings}
+      <section class="pi-loaded-files pi-loaded-files--compact">
+        <strong>${model.files.length} fichier(s) BPMN chargé(s)</strong>
+        <details class="pi-loaded-files__details"><summary>Consulter les fichiers</summary><ul>${files}</ul></details>
+        <button type="button" class="btn-ghost" data-add-bpmn-files>Ajouter des fichiers BPMN</button>
+      </section>
+      ${renderProcessWorkspace(model, selectedRecord)}
+      <section class="pi-dashboard"><h3>Synthèse ${selectedRecord ? 'du processus sélectionné' : 'du lot importé'}</h3><div class="pi-kpi-grid">${metrics}</div></section>
+      ${identity}${renderExportModal()}`;
+    const nextViewerContainer = host.querySelector('#piViewerCanvas');
+    if (existingViewerContainer && nextViewerContainer) {
+      nextViewerContainer.replaceWith(existingViewerContainer);
+      state.viewerContainer = existingViewerContainer;
+      if (state.viewer && state.viewer.get) {
+        try {
+          state.viewer.get('canvas').resized();
+        } catch (error) {
+          console.warn('[ProcessIdentity] Impossible de redimensionner le viewer BPMN.', error.message || String(error));
+        }
+      }
+    } else {
+      state.viewerContainer = nextViewerContainer || null;
+    }
     bindResultEvents(host);
+    loadSelectedProcessDiagram(selectedRecord);
   }
 
   function selectedRecord() {
@@ -1550,6 +1961,20 @@
     if (!record) return;
     const cell = host.querySelector(`[data-status-cell="${rowIndex}"]`);
     if (cell) cell.innerHTML = renderStatus(record.rows[rowIndex].status);
+    host.querySelectorAll('[data-tree-completion]').forEach(badge => {
+      if (badge.dataset.treeCompletion === record.key) badge.outerHTML = renderCompletionBadge(record);
+    });
+    const classification = processClassification(record);
+    host.querySelectorAll('[data-tree-role]').forEach(role => {
+      if (role.dataset.treeRole !== record.key) return;
+      role.className = `pi-tree-role pi-tree-role--${classification.kind}`;
+      role.textContent = classification.label;
+    });
+    const confirmedMainCount = state.model.processes.filter(item =>
+      processClassification(item).label === 'LP'
+    ).length;
+    const mainCount = host.querySelector('[data-tree-stat="confirmedMainCount"]');
+    if (mainCount) mainCount.textContent = String(confirmedMainCount);
     const metrics = computeMetrics(state.model, record);
     Object.entries(metrics).forEach(([key, value]) => {
       const metric = host.querySelector(`[data-pi-metric="${key}"]`);
@@ -1558,16 +1983,66 @@
   }
 
   function bindResultEvents(host) {
-    const select = host.querySelector('#processIdentitySelect');
-    if (select) select.addEventListener('change', () => {
-      state.selectedKey = select.value;
-      renderResults();
-    });
-    const addFilesButton = host.querySelector('#processIdentityAddFiles');
-    if (addFilesButton) addFilesButton.addEventListener('click', () => {
+    host.querySelectorAll('[data-add-bpmn-files]').forEach(addFilesButton =>
+      addFilesButton.addEventListener('click', () => {
       if (state.busy || state.exportBusy) return;
       const input = document.getElementById('processIdentityFileInput');
       if (input) input.click();
+      })
+    );
+    host.querySelectorAll('[data-tree-select]').forEach(button =>
+      button.addEventListener('click', () => selectProcess(button.dataset.treeSelect))
+    );
+    host.querySelectorAll('[data-tree-toggle]').forEach(button =>
+      button.addEventListener('click', () => {
+        const key = button.dataset.treeToggle;
+        if (state.expandedKeys.has(key)) state.expandedKeys.delete(key);
+        else state.expandedKeys.add(key);
+        renderResults();
+      })
+    );
+    const expandAll = host.querySelector('[data-tree-expand-all]');
+    if (expandAll) expandAll.addEventListener('click', () => {
+      state.model.processes.forEach(record => {
+        if (record.children && record.children.length) state.expandedKeys.add(record.key);
+      });
+      renderResults();
+    });
+    const collapseAll = host.querySelector('[data-tree-collapse-all]');
+    if (collapseAll) collapseAll.addEventListener('click', () => {
+      state.expandedKeys.clear();
+      renderResults();
+    });
+    const backButton = host.querySelector('[data-viewer-back]');
+    if (backButton) backButton.addEventListener('click', () => {
+      while (state.navigationHistory.length) {
+        const previousKey = state.navigationHistory.pop();
+        if (state.model.processes.some(record => record.key === previousKey)) {
+          selectProcess(previousKey, false);
+          return;
+        }
+      }
+    });
+    host.querySelectorAll('[data-viewer-zoom]').forEach(button =>
+      button.addEventListener('click', () => {
+        if (!state.viewer) return;
+        const canvas = state.viewer.get('canvas');
+        const action = button.dataset.viewerZoom;
+        if (action === 'in') canvas.zoom(canvas.zoom() * 1.25);
+        else if (action === 'out') canvas.zoom(canvas.zoom() * 0.8);
+        else if (action === 'fit') canvas.zoom('fit-viewport');
+        else if (action === 'reset') canvas.zoom(1);
+      })
+    );
+    const fullscreenButton = host.querySelector('[data-viewer-fullscreen]');
+    if (fullscreenButton) fullscreenButton.addEventListener('click', async () => {
+      const surface = host.querySelector('#piViewerSurface');
+      try {
+        if (document.fullscreenElement) await document.exitFullscreen();
+        else if (surface && typeof surface.requestFullscreen === 'function') await surface.requestFullscreen();
+      } catch (error) {
+        showMessage(`Plein écran indisponible : ${error.message || String(error)}`, 'error');
+      }
     });
     host.querySelectorAll('[data-remove-process]').forEach(button => button.addEventListener('click', () => {
       if (state.busy || state.exportBusy || !state.model) return;
@@ -2315,7 +2790,12 @@
     if (!result.removed) return;
     state.model = result.model;
     state.errors = result.model ? result.model.errors || [] : [];
-    if (state.selectedKey === processKey || !result.model) state.selectedKey = '__all__';
+    state.expandedKeys.delete(processKey);
+    state.navigationHistory = state.navigationHistory.filter(key => key !== processKey);
+    if (state.selectedKey === processKey || !result.model) {
+      const fallback = result.model && (result.model.roots[0] || result.model.processes[0]);
+      state.selectedKey = fallback ? fallback.key : '__all__';
+    }
     showMessage(`« ${result.removed.name} » a été retiré du lot.`, 'success');
     renderResults();
   }
@@ -2383,11 +2863,25 @@
       }
       if (generation !== state.generation) return;
       if (model) {
-        const nextModel = state.model ? mergeImportModels(state.model, model) : model;
+        const previousModel = state.model;
+        const nextModel = previousModel ? mergeImportModels(previousModel, model) : model;
         nextModel.errors = (nextModel.errors || []).concat(errors);
         state.model = nextModel;
         state.errors = nextModel.errors;
-        if (!nextModel.processes.some(record => record.key === state.selectedKey)) state.selectedKey = '__all__';
+        if (!previousModel) {
+          const initialSelection = nextModel.roots[0] || nextModel.processes[0];
+          state.selectedKey = initialSelection ? initialSelection.key : '__all__';
+          nextModel.roots.forEach(record => state.expandedKeys.add(record.key));
+          if (!nextModel.roots.length && initialSelection) state.expandedKeys.add(initialSelection.key);
+        } else {
+          model.processes.forEach(record => (record.parents || []).forEach(parent =>
+            state.expandedKeys.add(parent.key)
+          ));
+          if (!nextModel.processes.some(record => record.key === state.selectedKey)) {
+            const fallback = nextModel.roots[0] || nextModel.processes[0];
+            state.selectedKey = fallback ? fallback.key : '__all__';
+          }
+        }
         showMessage(`${model.files.length} nouveau(x) fichier(s) BPMN ajouté(s), ${nextModel.processes.length} processus au total.`, 'success');
       } else {
         state.errors = (state.model ? state.model.errors || [] : []).concat(errors);
@@ -2416,6 +2910,8 @@
     state.selectedKey = '__all__';
     state.errors = [];
     state.busy = false;
+    state.expandedKeys.clear();
+    state.navigationHistory = [];
     const input = document.getElementById('processIdentityFileInput');
     if (input) {
       input.value = '';
@@ -2480,6 +2976,9 @@
     unique,
     uniqueExact,
     buildRelations,
+    buildProcessHierarchy,
+    calculateIdentityCompletion,
+    processClassification,
     makeIdentityRows,
     setCellValue,
     configureThirdPartySystemMappings,
