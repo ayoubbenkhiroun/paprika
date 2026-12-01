@@ -179,9 +179,7 @@
   padding: 8px 10px;
 }
 
-.pi-dashboard,
-.pi-process-ident,
-.pi-process-list {
+.pi-dashboard {
   margin: 18px 0;
 }
 
@@ -587,6 +585,10 @@
   min-width: 92px;
 }
 
+.pi-process-remove {
+  white-space: nowrap;
+}
+
 .pi-process-list {
   padding: 14px;
   border: 1px solid var(--border-color);
@@ -602,10 +604,6 @@
   padding: 9px 0;
   border-top: 1px solid var(--border-color);
   font-size: 11px;
-}
-
-.pi-process-remove {
-  white-space: nowrap;
 }
 
 .pi-process-list-item span,

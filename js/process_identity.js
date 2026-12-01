@@ -1445,14 +1445,14 @@
     return `<div class="pi-table-wrap"><table class="pi-identity-table"><thead><tr><th>Attribut</th><th>Valeur</th><th>Source de l’information</th><th>Statut</th><th>Action</th></tr></thead><tbody>${record.rows.map((row, index) => `<tr><th scope="row">${escapeHtml(row.label)}</th><td>${renderEditor(row, index)}</td><td class="pi-source">${escapeHtml(row.source)}</td><td data-status-cell="${index}">${renderStatus(row.status)}</td><td><button type="button" class="btn-ghost pi-copy-field" data-copy-field="${index}" aria-label="Copier la valeur du champ ${escapeHtml(row.label)}">Copier</button></td></tr>`).join('')}</tbody></table></div>`;
   }
 
-  function processOptionLabel(record) {
-    const role = record.isShared ? 'partagé' : record.parents.length ? 'appelé' : record.isRoot ? 'racine détectée' : 'rôle indéterminé';
-    return `${record.name} — ${record.id || 'ID absent'} (${role}; ${record.fileName})`;
-  }
-
   function renderErrors(errors) {
     if (!errors.length) return '';
     return `<div class="pi-notice pi-notice--error" role="alert"><strong>Import partiel : ${errors.length} fichier(s) ignoré(s)</strong><ul>${errors.map(error => `<li><strong>${escapeHtml(error.fileName)}</strong> : ${escapeHtml(error.message)}</li>`).join('')}</ul></div>`;
+  }
+
+  function processOptionLabel(record) {
+    const role = record.isShared ? 'partagé' : record.parents.length ? 'appelé' : record.isRoot ? 'racine détectée' : 'rôle indéterminé';
+    return `${record.name} — ${record.id || 'ID absent'} (${role}; ${record.fileName})`;
   }
 
   function renderProcessSummary(record) {
