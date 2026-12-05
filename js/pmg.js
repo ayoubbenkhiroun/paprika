@@ -333,12 +333,17 @@ window.buildPmgStepHierarchyCard = function(act, opts) {
   `;
 };
 
+/** Modes d'ordonnancement qui affichent la vue Camunda en companion (au-dessus de l'arbre). */
+window.PMG_CAMUNDA_COMPANION_MODES = ['flow', 'diagram', 'level'];
+
+window.isPmgCamundaCompanionMode = function(mode) {
+  return window.PMG_CAMUNDA_COMPANION_MODES.includes(mode || window.pmgActivityOrderMode);
+};
+
 window.setPmgActivityOrderMode = function(mode) {
   if (!window.PMG_ORDER_MODES[mode]) return;
   window.pmgActivityOrderMode = mode;
   window.pmgUiViewMode = 'order';
-
-  if (window.hidePmgCamundaView) window.hidePmgCamundaView();
 
   document.querySelectorAll('.pmg-order-segmented-btn').forEach(btn => {
     btn.classList.remove('active');
@@ -348,7 +353,17 @@ window.setPmgActivityOrderMode = function(mode) {
 
   const descEl = document.getElementById('pmgActiveOrderModeDesc');
   if (descEl) {
-    descEl.innerHTML = window.PMG_ORDER_MODES[mode].desc;
+    const companionHint = window.isPmgCamundaCompanionMode(mode)
+      ? ' — cliquez une activité dans l\'arbre pour la centrer dans Camunda BPMN'
+      : '';
+    descEl.innerHTML = window.PMG_ORDER_MODES[mode].desc + companionHint;
+  }
+
+  if (window.isPmgCamundaCompanionMode(mode)) {
+    window.showPmgCamundaCompanion();
+  } else {
+    window.hidePmgCamundaView(false);
+    window.setPmgStep2DualViewLayout('tree-only');
   }
 
   if (window.pmgTempSubprocesses && window.pmgTempSubprocesses.length > 0) {
@@ -365,7 +380,34 @@ window.setPmgActivityOrderMode = function(mode) {
   if (window.renderPmgMatrix) window.renderPmgMatrix();
 };
 
-/** Vue Camunda BPMN lecture seule (zoom / pan) — n'altère pas le mode de tri. */
+/** Layout dual étape 2 : 'split' | 'camunda-only' | 'tree-only' */
+window.setPmgStep2DualViewLayout = function(layout) {
+  const dual = document.getElementById('pmgStep2DualView');
+  if (!dual) return;
+  dual.classList.remove('is-split', 'is-camunda-only', 'is-tree-only');
+  if (layout === 'split') dual.classList.add('is-split');
+  else if (layout === 'camunda-only') dual.classList.add('is-camunda-only');
+  else dual.classList.add('is-tree-only');
+
+  // bpmn-js doit recalculer sa taille après un changement de layout
+  setTimeout(() => {
+    const viewer = window.pmgCamundaViewerInstance;
+    if (!viewer || typeof viewer.get !== 'function') return;
+    try {
+      const canvas = viewer.get('canvas');
+      const eventBus = viewer.get('eventBus');
+      if (eventBus) eventBus.fire('canvas.resized');
+      if (canvas && typeof canvas.resized === 'function') canvas.resized();
+      if (canvas && window.pmgCamundaFocusedElementId) {
+        window.pmgCamundaFocusElement(window.pmgCamundaFocusedElementId);
+      } else if (canvas) {
+        canvas.zoom('fit-viewport');
+      }
+    } catch (_) {}
+  }, 60);
+};
+
+/** Vue Camunda BPMN exclusive (plein écran étape 2) — n'altère pas le mode de tri. */
 window.setPmgCamundaView = function() {
   window.pmgUiViewMode = 'camunda';
 
@@ -380,26 +422,73 @@ window.setPmgCamundaView = function() {
     descEl.textContent = 'Visualisation Camunda BPMN en lecture seule — zoom / panoramique uniquement (tri inchangé)';
   }
 
-  const treeContainer = document.getElementById('pmgVisualTreeContainer');
-  if (treeContainer) treeContainer.style.display = 'none';
-
   const viewerContainer = document.getElementById('pmgCamundaViewerContainer');
-  if (viewerContainer) viewerContainer.style.display = 'block';
+  if (viewerContainer) {
+    viewerContainer.style.display = 'block';
+    viewerContainer.classList.remove('pmg-camunda-viewer-container--companion');
+  }
+  const syncHint = document.getElementById('pmgCamundaSyncHint');
+  if (syncHint) syncHint.style.display = 'none';
 
-  window.pmgCamundaPopulateFileSelect();
-  window.pmgCamundaLoadSelectedFile();
+  window.setPmgStep2DualViewLayout('camunda-only');
+  window.pmgCamundaPopulateFileSelect(true);
+  // Différer le load pour que le layout camunda-only ait une taille réelle
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      window._pmgOpeningCamundaFromSummary = false;
+      window.pmgCamundaLoadSelectedFile();
+    });
+  });
 };
 
-window.hidePmgCamundaView = function() {
+/** Affiche Camunda en haut + arbre en bas pour Flux / BPMNDI / Hiérarchique. */
+window.showPmgCamundaCompanion = function() {
+  // Pendant l'ouverture depuis « Voir le process BPMN », ne pas lancer un 2e chargement concurrent
+  if (window._pmgOpeningCamundaFromSummary || window.pmgUiViewMode === 'camunda') {
+    return;
+  }
+  const viewerContainer = document.getElementById('pmgCamundaViewerContainer');
+  if (viewerContainer) {
+    viewerContainer.style.display = 'block';
+    viewerContainer.classList.add('pmg-camunda-viewer-container--companion');
+  }
+  const syncHint = document.getElementById('pmgCamundaSyncHint');
+  if (syncHint) syncHint.style.display = '';
+
+  const treeContainer = document.getElementById('pmgVisualTreeContainer');
+  if (treeContainer) treeContainer.style.display = 'block';
+
+  window.setPmgStep2DualViewLayout('split');
+  window.pmgCamundaPopulateFileSelect();
+  // Ne recharger le diagramme que s'il n'est pas déjà affiché
+  if (!window.pmgCamundaViewerInstance) {
+    window.pmgCamundaLoadSelectedFile().then(() => window.setPmgStep2DualViewLayout('split'));
+  } else {
+    window.setPmgStep2DualViewLayout('split');
+  }
+};
+
+/**
+ * Masque la vue Camunda.
+ * @param {boolean} [destroy=true] Détruire l'instance bpmn-js (true = reset complet).
+ */
+window.hidePmgCamundaView = function(destroy = true) {
   const viewerContainer = document.getElementById('pmgCamundaViewerContainer');
   if (viewerContainer) viewerContainer.style.display = 'none';
 
   const treeContainer = document.getElementById('pmgVisualTreeContainer');
   if (treeContainer) treeContainer.style.display = '';
 
-  if (window.pmgCamundaViewerInstance) {
-    try { window.pmgCamundaViewerInstance.destroy(); } catch (e) {}
-    window.pmgCamundaViewerInstance = null;
+  window.setPmgStep2DualViewLayout('tree-only');
+
+  if (destroy) {
+    window.pmgCamundaClearFocus();
+    if (window.pmgCamundaViewerInstance) {
+      try { window.pmgCamundaViewerInstance.destroy(); } catch (e) {}
+      window.pmgCamundaViewerInstance = null;
+    }
+    const canvasEl = document.getElementById('pmgCamundaViewerCanvas');
+    if (canvasEl) canvasEl.innerHTML = '';
   }
 };
 
@@ -545,6 +634,8 @@ window.pmgCamundaPopulateProjectSelect = function() {
 };
 
 window.pmgCamundaOnProjectChange = function() {
+  // Ignorer les change events déclenchés pendant le peuplement programmatique des <select>
+  if (window._pmgCamundaSuppressSelectChange || window._pmgOpeningCamundaFromSummary) return;
   const projSelect = document.getElementById('pmgCamundaProjectSelect');
   if (projSelect) {
     window.pmgCamundaSelectedProject = projSelect.value || null;
@@ -555,58 +646,80 @@ window.pmgCamundaOnProjectChange = function() {
   window.pmgCamundaLoadSelectedFile();
 };
 
+window.pmgCamundaOnFileChange = function() {
+  if (window._pmgCamundaSuppressSelectChange || window._pmgOpeningCamundaFromSummary) return;
+  window.pmgCamundaLoadSelectedFile();
+};
+
 window.pmgCamundaPopulateFileSelect = function(forceParentDefault = false) {
   const select = document.getElementById('pmgCamundaFileSelect');
   if (!select) return;
 
-  window.pmgCamundaPopulateProjectSelect();
+  window._pmgCamundaSuppressSelectChange = true;
+  try {
+    window.pmgCamundaPopulateProjectSelect();
 
-  const entries = window.pmgCurrentFileEntries || [];
-  select.innerHTML = '';
-  if (!entries.length) {
-    select.innerHTML = '<option value="">Aucun fichier BPMN importé</option>';
-    window.pmgCamundaSelectedFile = null;
-    return;
+    const entries = window.pmgCurrentFileEntries || [];
+    select.innerHTML = '';
+    if (!entries.length) {
+      select.innerHTML = '<option value="">Aucun fichier BPMN importé</option>';
+      window.pmgCamundaSelectedFile = null;
+      return;
+    }
+
+    const scopedItems = window.pmgCamundaGetProjectFileEntries(window.pmgCamundaSelectedProject);
+    const items = scopedItems.length ? scopedItems : entries.map((e, i) => ({ entry: e, isParent: i === 0 }));
+
+    const prev = forceParentDefault ? '' : (window.pmgCamundaSelectedFile || select.value || '');
+    const hasPrevInScope = prev && items.some((it) => it.entry && it.entry.fileName === prev);
+    const parentItem = items.find((it) => it.isParent) || items[0];
+    const preferred = hasPrevInScope ? prev : (parentItem && parentItem.entry ? parentItem.entry.fileName : '');
+
+    items.forEach(({ entry, isParent }) => {
+      if (!entry) return;
+      const opt = document.createElement('option');
+      opt.value = entry.fileName;
+      opt.textContent = isParent ? `🏛️ [Père] ${entry.fileName}` : `📄 ${entry.fileName}`;
+      if (entry.fileName === preferred) opt.selected = true;
+      select.appendChild(opt);
+    });
+
+    window.pmgCamundaSelectedFile = select.value || preferred || (items[0] && items[0].entry ? items[0].entry.fileName : null);
+  } finally {
+    window._pmgCamundaSuppressSelectChange = false;
   }
-
-  const scopedItems = window.pmgCamundaGetProjectFileEntries(window.pmgCamundaSelectedProject);
-  const items = scopedItems.length ? scopedItems : entries.map((e, i) => ({ entry: e, isParent: i === 0 }));
-
-  const prev = forceParentDefault ? '' : (window.pmgCamundaSelectedFile || select.value || '');
-  const hasPrevInScope = prev && items.some((it) => it.entry && it.entry.fileName === prev);
-  const parentItem = items.find((it) => it.isParent) || items[0];
-  const preferred = hasPrevInScope ? prev : (parentItem && parentItem.entry ? parentItem.entry.fileName : '');
-
-  items.forEach(({ entry, isParent }) => {
-    if (!entry) return;
-    const opt = document.createElement('option');
-    opt.value = entry.fileName;
-    opt.textContent = isParent ? `🏛️ [Père] ${entry.fileName}` : `📄 ${entry.fileName}`;
-    if (entry.fileName === preferred) opt.selected = true;
-    select.appendChild(opt);
-  });
-
-  window.pmgCamundaSelectedFile = select.value || preferred || (items[0] && items[0].entry ? items[0].entry.fileName : null);
 };
 
 window.pmgCamundaGetViewerCtor = function() {
   return window.BpmnNavigatedViewer || window.BpmnJS || null;
 };
 
+window.pmgCamundaPendingFocusId = null;
+window.pmgCamundaFocusedElementId = null;
+window.pmgCamundaLoadGeneration = 0;
+
 window.pmgCamundaLoadSelectedFile = async function() {
+  if (window._pmgCamundaSuppressSelectChange) return;
+
   const select = document.getElementById('pmgCamundaFileSelect');
   const canvasEl = document.getElementById('pmgCamundaViewerCanvas');
+  const viewerContainer = document.getElementById('pmgCamundaViewerContainer');
   if (!canvasEl) return;
 
+  const loadId = ++window.pmgCamundaLoadGeneration;
   const fileName = (select && select.value) || window.pmgCamundaSelectedFile;
   window.pmgCamundaSelectedFile = fileName || null;
 
   const entries = window.pmgCurrentFileEntries || [];
   const entry = entries.find((e) => e.fileName === fileName) || entries[0];
 
-  if (window.pmgCamundaViewerInstance) {
-    try { window.pmgCamundaViewerInstance.destroy(); } catch (e) {}
-    window.pmgCamundaViewerInstance = null;
+  // Détacher l'ancienne instance AVANT clearFocus pour éviter .get() sur un viewer détruit
+  const prevViewer = window.pmgCamundaViewerInstance;
+  window.pmgCamundaViewerInstance = null;
+  window.pmgCamundaFocusedElementId = null;
+  canvasEl.classList.remove('bpmn-canvas-focused');
+  if (prevViewer) {
+    try { prevViewer.destroy(); } catch (e) {}
   }
   canvasEl.innerHTML = '';
 
@@ -621,36 +734,271 @@ window.pmgCamundaLoadSelectedFile = async function() {
     return;
   }
 
+  // S'assurer que le conteneur est visible avant d'instancier bpmn-js
+  if (viewerContainer) viewerContainer.style.display = 'block';
+  // Attendre 1-2 frames pour que le layout (camunda-only / split) calcule la taille
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  if (loadId !== window.pmgCamundaLoadGeneration) return;
+
+  let viewer = null;
   try {
-    window.pmgCamundaViewerInstance = new ViewerCtor({
-      container: canvasEl
-    });
-    await window.pmgCamundaViewerInstance.importXML(entry.content);
-    const canvas = window.pmgCamundaViewerInstance.get('canvas');
+    viewer = new ViewerCtor({ container: canvasEl });
+    if (loadId !== window.pmgCamundaLoadGeneration) {
+      try { viewer.destroy(); } catch (_) {}
+      return;
+    }
+    // Ne PAS publier l'instance avant importXML — un load concurrent pourrait
+    // la détruire pendant l'await et provoquer "Cannot read properties of null (reading 'get')"
+    await viewer.importXML(entry.content);
+    if (loadId !== window.pmgCamundaLoadGeneration) {
+      try { viewer.destroy(); } catch (_) {}
+      return;
+    }
+
+    if (!viewer || typeof viewer.get !== 'function') {
+      throw new Error('Viewer bpmn-js indisponible après importXML.');
+    }
+    const canvas = viewer.get('canvas');
+    if (!canvas) {
+      throw new Error('Canvas bpmn-js indisponible après importXML.');
+    }
+
+    window.pmgCamundaViewerInstance = viewer;
+    try {
+      if (typeof canvas.resized === 'function') canvas.resized();
+    } catch (_) {}
     canvas.zoom('fit-viewport');
+
+    const pending = window.pmgCamundaPendingFocusId;
+    window.pmgCamundaPendingFocusId = null;
+    if (pending) {
+      setTimeout(() => {
+        if (loadId === window.pmgCamundaLoadGeneration) {
+          window.pmgCamundaFocusElement(pending);
+        }
+      }, 40);
+    }
   } catch (err) {
+    try { if (viewer) viewer.destroy(); } catch (_) {}
+    if (window.pmgCamundaViewerInstance === viewer) {
+      window.pmgCamundaViewerInstance = null;
+    }
+    if (loadId !== window.pmgCamundaLoadGeneration) return;
     console.error('Erreur vue Camunda PMG:', err);
     canvasEl.innerHTML = `<div style="padding:40px; text-align:center; color:#dc2626;"><strong>Erreur d’affichage :</strong><p>${String(err && err.message ? err.message : err)}</p></div>`;
-    window.pmgCamundaViewerInstance = null;
   }
 };
 
 window.pmgCamundaZoomIn = function() {
-  if (!window.pmgCamundaViewerInstance) return;
-  const canvas = window.pmgCamundaViewerInstance.get('canvas');
-  canvas.zoom(canvas.zoom() * 1.25);
+  const viewer = window.pmgCamundaViewerInstance;
+  if (!viewer || typeof viewer.get !== 'function') return;
+  try {
+    const canvas = viewer.get('canvas');
+    if (canvas) canvas.zoom(canvas.zoom() * 1.25);
+  } catch (_) {}
 };
 
 window.pmgCamundaZoomOut = function() {
-  if (!window.pmgCamundaViewerInstance) return;
-  const canvas = window.pmgCamundaViewerInstance.get('canvas');
-  canvas.zoom(canvas.zoom() * 0.8);
+  const viewer = window.pmgCamundaViewerInstance;
+  if (!viewer || typeof viewer.get !== 'function') return;
+  try {
+    const canvas = viewer.get('canvas');
+    if (canvas) canvas.zoom(canvas.zoom() * 0.8);
+  } catch (_) {}
 };
 
 window.pmgCamundaZoomFit = function() {
-  if (!window.pmgCamundaViewerInstance) return;
-  const canvas = window.pmgCamundaViewerInstance.get('canvas');
-  canvas.zoom('fit-viewport');
+  const viewer = window.pmgCamundaViewerInstance;
+  if (!viewer || typeof viewer.get !== 'function') return;
+  window.pmgCamundaClearFocus();
+  try {
+    const canvas = viewer.get('canvas');
+    if (canvas) canvas.zoom('fit-viewport');
+  } catch (_) {}
+};
+
+window.pmgCamundaClearFocus = function() {
+  window.pmgCamundaFocusedElementId = null;
+  const canvasEl = document.getElementById('pmgCamundaViewerCanvas');
+  if (canvasEl) canvasEl.classList.remove('bpmn-canvas-focused');
+
+  document.querySelectorAll('#pmgVisualTreeBox .pmg-tree-card.is-camunda-focused')
+    .forEach(el => el.classList.remove('is-camunda-focused'));
+
+  const viewer = window.pmgCamundaViewerInstance;
+  if (!viewer || typeof viewer.get !== 'function') return;
+  try {
+    const canvas = viewer.get('canvas');
+    const elementRegistry = viewer.get('elementRegistry');
+    if (!canvas || !elementRegistry) return;
+    elementRegistry.forEach(el => {
+      try { canvas.removeMarker(el.id, 'bpmn-highlight-focus'); } catch (_) {}
+    });
+  } catch (_) {}
+};
+
+/** Ancre le scroll de la page sur la barre Zoom / Ajuster / Focus. */
+window.pmgCamundaScrollToZoomBar = function() {
+  const zoomBar = document.getElementById('pmgCamundaZoomBar');
+  const viewerContainer = document.getElementById('pmgCamundaViewerContainer');
+  if (!zoomBar || !viewerContainer || viewerContainer.style.display === 'none') return;
+  try {
+    zoomBar.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (_) {
+    try { zoomBar.scrollIntoView(true); } catch (__) {}
+  }
+};
+
+/** Centre et surligne un élément BPMN dans la vue Camunda (id technique BPMN). */
+window.pmgCamundaFocusElement = function(elementId) {
+  const viewer = window.pmgCamundaViewerInstance;
+  if (!elementId || !viewer || typeof viewer.get !== 'function') return false;
+  try {
+    const canvas = viewer.get('canvas');
+    const elementRegistry = viewer.get('elementRegistry');
+    if (!canvas || !elementRegistry) return false;
+    const canvasEl = document.getElementById('pmgCamundaViewerCanvas');
+
+    elementRegistry.forEach(el => {
+      try { canvas.removeMarker(el.id, 'bpmn-highlight-focus'); } catch (_) {}
+    });
+
+    const shape = elementRegistry.get(elementId);
+    if (!shape) {
+      if (canvasEl) canvasEl.classList.remove('bpmn-canvas-focused');
+      return false;
+    }
+
+    if (canvasEl) canvasEl.classList.add('bpmn-canvas-focused');
+    canvas.addMarker(elementId, 'bpmn-highlight-focus');
+    window.pmgCamundaFocusedElementId = elementId;
+
+    // Centrer uniquement dans le canvas bpmn-js (sans scroller la page / l'arbre)
+    const pageX = window.scrollX || window.pageXOffset || 0;
+    const pageY = window.scrollY || window.pageYOffset || 0;
+    try {
+      canvas.scrollToElement(shape);
+    } catch (_) {
+      if (shape.x !== undefined && shape.y !== undefined) {
+        const w = Math.max((shape.width || 100) * 4, 480);
+        const h = Math.max((shape.height || 80) * 4, 320);
+        canvas.viewbox({
+          x: shape.x - w * 0.35,
+          y: shape.y - h * 0.35,
+          width: w,
+          height: h
+        });
+      }
+    }
+    // Restaurer la position de scroll de la page si le navigateur l'a déplacée
+    window.scrollTo(pageX, pageY);
+    return true;
+  } catch (err) {
+    console.warn('Focus Camunda PMG impossible:', err);
+    return false;
+  }
+};
+
+/**
+ * Depuis l'arborescence : charge le bon fichier BPMN si besoin, puis focus l'activité / Call Activity.
+ * @param {string} elementId id BPMN (pas uniqueId)
+ * @param {string} [fileName] fichier BPMN contenant l'élément
+ * @param {string} [uniqueId] pour surligner la carte dans l'arbre
+ * @param {string} [rootParentId] projet à sélectionner
+ */
+window.focusPmgActivityInCamundaView = async function(elementId, fileName, uniqueId, rootParentId) {
+  if (!elementId) return;
+
+  // Mémoriser la position de scroll (page + arbre) pour la restaurer après le focus canvas
+  const pageX = window.scrollX || window.pageXOffset || 0;
+  const pageY = window.scrollY || window.pageYOffset || 0;
+  const treeBox = document.getElementById('pmgVisualTreeBox');
+  const treeScroll = treeBox ? treeBox.scrollTop : 0;
+  const restoreScroll = () => {
+    window.scrollTo(pageX, pageY);
+    if (treeBox) treeBox.scrollTop = treeScroll;
+  };
+
+  // Afficher le companion seulement s'il n'est pas déjà visible (évite un reflow / scroll)
+  const viewerContainer = document.getElementById('pmgCamundaViewerContainer');
+  const companionVisible = viewerContainer && viewerContainer.style.display !== 'none'
+    && viewerContainer.classList.contains('pmg-camunda-viewer-container--companion');
+  if (window.pmgUiViewMode !== 'camunda' && !companionVisible) {
+    if (!window.isPmgCamundaCompanionMode()) {
+      window.setPmgActivityOrderMode(window.pmgActivityOrderMode === 'xml' ? 'flow' : (window.pmgActivityOrderMode || 'flow'));
+    } else if (typeof window.showPmgCamundaCompanion === 'function') {
+      window.showPmgCamundaCompanion();
+    }
+  }
+
+  // Surlignage carte arbre (sans scroll)
+  document.querySelectorAll('#pmgVisualTreeBox .pmg-tree-card.is-camunda-focused')
+    .forEach(el => el.classList.remove('is-camunda-focused'));
+  if (uniqueId) {
+    const cards = document.querySelectorAll('#pmgVisualTreeBox .pmg-tree-card[data-unique-id]');
+    let card = null;
+    cards.forEach(el => {
+      if (!card && el.getAttribute('data-unique-id') === uniqueId) card = el;
+    });
+    if (card) card.classList.add('is-camunda-focused');
+  }
+
+  // Aligner le projet Camunda si fourni
+  if (rootParentId && rootParentId !== window.pmgCamundaSelectedProject) {
+    const projSelect = document.getElementById('pmgCamundaProjectSelect');
+    if (projSelect && Array.from(projSelect.options).some(o => o.value === rootParentId)) {
+      projSelect.value = rootParentId;
+      window.pmgCamundaSelectedProject = rootParentId;
+      window.pmgCamundaPopulateFileSelect(false);
+    }
+  }
+
+  const targetFile = fileName || window.pmgCamundaSelectedFile;
+  const select = document.getElementById('pmgCamundaFileSelect');
+  const currentFile = (select && select.value) || window.pmgCamundaSelectedFile;
+  const needsReload = Boolean(targetFile) && targetFile !== currentFile;
+
+  if (needsReload && select) {
+    // S'assurer que le fichier est dans la liste du projet
+    if (!Array.from(select.options).some(o => o.value === targetFile)) {
+      // Essayer tous les projets si le fichier n'est pas dans le projet courant
+      const entries = window.pmgCurrentFileEntries || [];
+      if (entries.some(e => e.fileName === targetFile)) {
+        window.pmgCamundaSelectedProject = null;
+        window.pmgCamundaPopulateFileSelect(false);
+      }
+    }
+    if (Array.from(select.options).some(o => o.value === targetFile)) {
+      select.value = targetFile;
+      window.pmgCamundaSelectedFile = targetFile;
+      window.pmgCamundaPendingFocusId = elementId;
+      await window.pmgCamundaLoadSelectedFile();
+      restoreScroll();
+      requestAnimationFrame(restoreScroll);
+      setTimeout(restoreScroll, 50);
+      return;
+    }
+  }
+
+  // Même fichier déjà chargé
+  if (!window.pmgCamundaViewerInstance) {
+    window.pmgCamundaPendingFocusId = elementId;
+    await window.pmgCamundaLoadSelectedFile();
+    restoreScroll();
+    requestAnimationFrame(restoreScroll);
+    return;
+  }
+
+  const ok = window.pmgCamundaFocusElement(elementId);
+  if (!ok && targetFile && targetFile !== currentFile) {
+    window.pmgCamundaPendingFocusId = elementId;
+    window.pmgCamundaSelectedFile = targetFile;
+    if (select) select.value = targetFile;
+    await window.pmgCamundaLoadSelectedFile();
+  }
+  restoreScroll();
+  requestAnimationFrame(restoreScroll);
+  setTimeout(restoreScroll, 50);
 };
 
 window.openPmgParentProcessModal = function() {
@@ -1018,13 +1366,15 @@ window.openPmgSharedGuideModal = function(focusMode = 'overview') {
 window.setPmgParentFilter = function(filterVal) {
   window.pmgParentFilter = filterVal;
   window.renderPmgParentFilterBar();
-  if (window.pmgUiViewMode === 'camunda') {
+  if (!window._pmgOpeningCamundaFromSummary
+      && (window.pmgUiViewMode === 'camunda' || (window.isPmgCamundaCompanionMode && window.isPmgCamundaCompanionMode()))) {
     window.pmgCamundaSelectedProject = (filterVal && filterVal !== 'all' && filterVal !== 'shared_only') ? filterVal : null;
     window.pmgCamundaSelectedFile = null;
     window.pmgCamundaPopulateFileSelect(true);
     window.pmgCamundaLoadSelectedFile();
-  } else {
-    if (window.renderPmgVisualTree) window.renderPmgVisualTree();
+  }
+  if (window.pmgUiViewMode !== 'camunda' && window.renderPmgVisualTree) {
+    window.renderPmgVisualTree();
   }
   if (window.renderPmgStep2Kpis) window.renderPmgStep2Kpis();
   if (window.renderPmgStep2ManualTable) window.renderPmgStep2ManualTable();
@@ -1151,6 +1501,12 @@ window.pmgStepGoBack = function(targetStep) {
   const progressBar = document.getElementById('pmgStepperProgress');
   if (progressBar) progressBar.style.width = progressWidths[targetStep] || '0%';
 
+  if (targetStep === 2 && window.pmgUiViewMode !== 'camunda'
+      && window.isPmgCamundaCompanionMode && window.isPmgCamundaCompanionMode()
+      && window.showPmgCamundaCompanion) {
+    window.showPmgCamundaCompanion();
+  }
+
   if (typeof window.renderAllPmgStepKpis === 'function') {
     window.renderAllPmgStepKpis();
   }
@@ -1239,6 +1595,12 @@ window.pmgStepGoBack = function(targetStep) {
   const progressWidths = { 1: '0%', 2: '25%', 3: '50%', 4: '75%', 5: '100%' };
   const progressBar = document.getElementById('pmgStepperProgress');
   if (progressBar) progressBar.style.width = progressWidths[targetStep] || '0%';
+
+  if (targetStep === 2 && window.pmgUiViewMode !== 'camunda'
+      && window.isPmgCamundaCompanionMode && window.isPmgCamundaCompanionMode()
+      && window.showPmgCamundaCompanion) {
+    window.showPmgCamundaCompanion();
+  }
 };
 
 // ---------- PMG LocalStorage Auto-Save & Persistence Module ----------
@@ -4802,10 +5164,17 @@ window.renderPmgVisualTree = function(activities) {
         ? window.getPmgTypeBadgeColors(node.type || node.typeLabel)
         : { color: meta.color || '#64748b', background: (meta.color || '#64748b') + '26', borderColor: meta.color || '#64748b' };
 
+      const bpmnElementId = node.id || '';
+      const bpmnFileName = node.fileName || '';
+      const rootParentId = node.rootParentId || '';
+      const focusAttrs = bpmnElementId
+        ? ` onclick="event.preventDefault(); focusPmgActivityInCamundaView('${escAttr(bpmnElementId)}', '${escAttr(bpmnFileName)}', '${escAttr(safeId)}', '${escAttr(rootParentId)}')" title="Centrer cette activité dans la vue Camunda BPMN"`
+        : '';
+
       html += `
         <li class="pmg-tree-node${isContextOnly ? ' pmg-tree-node--context' : ' pmg-tree-node--match'}" data-name="${escAttr((node.name || '').toLowerCase())}" data-id="${escAttr(safeId)}" data-type="${escAttr(typeKey)}" data-context="${isContextOnly ? '1' : '0'}" style="margin:6px 0; opacity:1;">
-          <div style="display:flex; align-items:flex-start; gap:8px; background:${nodeBg}; padding:8px 10px; border-radius:6px; border:${nodeBorder}; flex-wrap:wrap;">
-            ${hasChildren ? `<button class="tree-toggle-btn" onclick="togglePmgTreeNode(this)" style="background:none; border:none; color:var(--text-primary); cursor:pointer; font-weight:bold; font-size:12px; padding:0 4px; margin-top:2px;">▼</button>` : `<span style="width:14px; display:inline-block;"></span>`}
+          <div class="pmg-tree-card${bpmnElementId ? ' pmg-tree-card--focusable' : ''}" data-unique-id="${escAttr(safeId)}" data-bpmn-id="${escAttr(bpmnElementId)}" data-file-name="${escAttr(bpmnFileName)}"${focusAttrs} style="display:flex; align-items:flex-start; gap:8px; background:${nodeBg}; padding:8px 10px; border-radius:6px; border:${nodeBorder}; flex-wrap:wrap;">
+            ${hasChildren ? `<button class="tree-toggle-btn" onclick="event.stopPropagation(); togglePmgTreeNode(this)" style="background:none; border:none; color:var(--text-primary); cursor:pointer; font-weight:bold; font-size:12px; padding:0 4px; margin-top:2px;">▼</button>` : `<span style="width:14px; display:inline-block;"></span>`}
             ${orderPill}
             <span style="font-size:15px; line-height:1.2;">${icon}</span>
             <div style="display:flex; flex-direction:column; gap:4px; min-width:0; flex:1;">
@@ -6505,6 +6874,7 @@ window.selectPmgProject = function(rootProcId, targetStep = 1, shouldScroll = tr
   if (typeof window.renderPmgStep4Kpis === 'function') window.renderPmgStep4Kpis();
   if (typeof window.renderPmgStep5Kpis === 'function') window.renderPmgStep5Kpis();
 
+
   // 5. Mettre en surbrillance la carte projet sélectionnée
   if (typeof window.renderPmgBatchSummary === 'function') {
     window.renderPmgBatchSummary(batch);
@@ -6523,7 +6893,38 @@ window.selectPmgProject = function(rootProcId, targetStep = 1, shouldScroll = tr
 };
 
 window.focusPmgProject = function(rootProcId) {
-  window.selectPmgProject(rootProcId, 2);
+  // Préparer la vue Camunda exclusive avant les effets de bord de selectPmgProject
+  // (évite la course companion load vs camunda-only load → erreur .get() null)
+  window.pmgUiViewMode = 'camunda';
+  window.pmgCamundaSelectedProject = rootProcId || null;
+  window.pmgCamundaSelectedFile = null;
+  window._pmgOpeningCamundaFromSummary = true;
+  window._pmgCamundaSuppressSelectChange = true;
+
+  // shouldScroll=false : on scrolle vers Camunda, pas vers le haut du wizard / synthèse
+  if (typeof window.selectPmgProject === 'function') {
+    window.selectPmgProject(rootProcId, 2, false);
+  } else if (typeof window.pmgStepGoBack === 'function') {
+    window.pmgStepGoBack(2);
+  }
+
+  // Laisser le panneau étape 2 s'afficher, puis ouvrir Camunda et scroller dessus
+  setTimeout(() => {
+    window._pmgCamundaSuppressSelectChange = false;
+    if (typeof window.setPmgCamundaView === 'function') {
+      window.setPmgCamundaView();
+    }
+    // _pmgOpeningCamundaFromSummary est levé dans setPmgCamundaView juste avant le load
+
+    setTimeout(() => {
+      const target = document.getElementById('pmgCamundaZoomBar')
+        || document.getElementById('pmgCamundaViewerContainer')
+        || document.getElementById('btnOrderCamunda');
+      if (target && typeof target.scrollIntoView === 'function') {
+        try { target.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (_) {}
+      }
+    }, 180);
+  }, 80);
 };
 
 window.togglePmgSummaryProjectMenu = function() {
@@ -8026,6 +8427,7 @@ window.populatePmgAllStepsFromBpmnBatch = function(batchResult) {
     rootParentName: a.rootParentName,
     parentProcessId: a.parentProcessId,
     parentProcessName: a.parentProcessName,
+    fileName: a.fileName || '',
     isSharedSubprocess: a.isSharedSubprocess,
     sharedParentNames: a.sharedParentNames,
     callers: a.callers,
@@ -8055,8 +8457,11 @@ window.populatePmgAllStepsFromBpmnBatch = function(batchResult) {
     window.pmgCamundaSelectedFile = null;
     window.pmgCamundaPopulateFileSelect(true);
     window.pmgCamundaLoadSelectedFile();
-  } else if (window.renderPmgVisualTree) {
-    window.renderPmgVisualTree(activities);
+  } else {
+    if (window.renderPmgVisualTree) window.renderPmgVisualTree(activities);
+    if (window.isPmgCamundaCompanionMode && window.isPmgCamundaCompanionMode() && window.showPmgCamundaCompanion) {
+      window.showPmgCamundaCompanion();
+    }
   }
   if (window.renderPmgStep2ManualTable) window.renderPmgStep2ManualTable();
   if (window.renderPmgStep3ManualTable) window.renderPmgStep3ManualTable();
@@ -8512,7 +8917,7 @@ window.renderPmgBatchSummary = function(batchResult) {
                 </div>
               </div>
               <div class="pmg-project-card-actions">
-                <button type="button" class="btn-ghost pmg-project-focus-btn" onclick="focusPmgProject('${escAttr(proj.id)}')" title="Filtrer et afficher l'arborescence de ce projet">🎯 Voir l'arbre</button>
+                <button type="button" class="btn-ghost pmg-project-focus-btn" onclick="focusPmgProject('${escAttr(proj.id)}')" title="Ouvrir la vue Camunda BPMN de ce projet">🗺️ Voir le process BPMN</button>
                 ${removeBtn}
               </div>
             </div>

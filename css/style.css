@@ -4230,12 +4230,123 @@ tr:hover td {
   box-shadow: 0 2px 8px rgba(0, 156, 215, 0.3);
 }
 
+/* Affichage étape 2 : Camunda en haut + Arbre en bas */
+.pmg-step2-dual-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.pmg-step2-dual-view.is-split #pmgCamundaViewerContainer {
+  display: block !important;
+  width: 100%;
+  margin: 0;
+}
+
+.pmg-step2-dual-view.is-split #pmgVisualTreeContainer {
+  display: block !important;
+  width: 100%;
+  margin: 0;
+}
+
+.pmg-step2-dual-view.is-camunda-only #pmgCamundaViewerContainer {
+  display: block !important;
+  width: 100%;
+}
+
+.pmg-step2-dual-view.is-camunda-only #pmgVisualTreeContainer {
+  display: none !important;
+}
+
+.pmg-step2-dual-view.is-tree-only #pmgCamundaViewerContainer {
+  display: none !important;
+}
+
+.pmg-step2-dual-view.is-tree-only #pmgVisualTreeContainer {
+  display: block;
+  width: 100%;
+}
+
+.pmg-visual-tree-panel-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.pmg-visual-tree-panel-title {
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.pmg-visual-tree-panel-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.pmg-visual-tree-search {
+  height: 32px;
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: var(--border-radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  width: 180px;
+}
+
+.pmg-visual-tree-box {
+  border: 1px solid var(--border-color);
+  border-radius: var(--border-radius-md);
+  padding: 15px;
+  background: var(--bg-card);
+  max-height: 400px;
+  overflow-y: auto;
+}
+
 .pmg-camunda-viewer-container {
   background: var(--bg-card);
   border: 1px solid var(--border-color);
   border-radius: var(--border-radius-md);
   overflow: hidden;
   box-shadow: var(--shadow-sm);
+}
+
+.pmg-camunda-viewer-container--companion .pmg-camunda-viewer-canvas {
+  height: min(42vh, 380px);
+  min-height: 260px;
+}
+
+.pmg-camunda-sync-hint {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: rgba(0, 156, 215, 0.08);
+  border: 1px solid rgba(0, 156, 215, 0.22);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.pmg-tree-card--focusable {
+  cursor: pointer;
+  transition: box-shadow 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+
+.pmg-tree-card--focusable:hover {
+  box-shadow: 0 0 0 2px rgba(0, 156, 215, 0.25);
+  border-color: rgba(0, 156, 215, 0.55) !important;
+}
+
+.pmg-tree-card.is-camunda-focused {
+  box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.55), 0 4px 14px rgba(2, 132, 199, 0.18);
+  border-color: #0284c7 !important;
+  background: rgba(2, 132, 199, 0.08) !important;
 }
 
 .pmg-camunda-viewer-toolbar {
@@ -4247,6 +4358,18 @@ tr:hover td {
   padding: 10px 14px;
   border-bottom: 1px solid var(--border-color);
   background: linear-gradient(90deg, rgba(0, 156, 215, 0.06), rgba(99, 102, 241, 0.04));
+}
+
+.pmg-camunda-zoom-bar {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-color);
+  background: var(--bg-card);
+  box-shadow: 0 1px 0 rgba(15, 23, 42, 0.04);
 }
 
 .pmg-camunda-toolbar-left {
