@@ -704,13 +704,138 @@ window.pmgCamundaOnProjectChange = function() {
   }
   // Réinitialiser le fichier sélectionné pour charger par défaut le process père du projet choisi
   window.pmgCamundaSelectedFile = null;
+  window.pmgCamundaNavStack = [];
+  window.pmgCamundaUpdateNavBackBtn();
   window.pmgCamundaPopulateFileSelect(true);
   window.pmgCamundaLoadSelectedFile();
 };
 
 window.pmgCamundaOnFileChange = function() {
   if (window._pmgCamundaSuppressSelectChange || window._pmgOpeningCamundaFromSummary) return;
+  window.pmgCamundaNavStack = [];
+  window.pmgCamundaUpdateNavBackBtn();
+  window.pmgCamundaSyncFilePickerUI();
   window.pmgCamundaLoadSelectedFile();
+};
+
+window.pmgCamundaNavStack = [];
+
+window.pmgCamundaUpdateNavBackBtn = function() {
+  const btn = document.getElementById('pmgCamundaNavBackBtn');
+  if (!btn) return;
+  const stack = window.pmgCamundaNavStack || [];
+  btn.style.display = stack.length ? '' : 'none';
+  if (stack.length) {
+    const top = stack[stack.length - 1];
+    btn.title = top && top.fileName ? `Revenir à ${top.fileName}` : 'Revenir au processus parent';
+  }
+};
+
+window.pmgCamundaGetFileLabel = function(fileName, isParent) {
+  if (!fileName) return '— Aucun fichier —';
+  return isParent ? `🏛️ [Père] ${fileName}` : `📄 ${fileName}`;
+};
+
+window.pmgCamundaSyncFilePickerUI = function() {
+  const select = document.getElementById('pmgCamundaFileSelect');
+  const trigger = document.getElementById('pmgCamundaFileTrigger');
+  const list = document.getElementById('pmgCamundaFileList');
+  if (!select || !trigger) return;
+
+  const selected = select.value || window.pmgCamundaSelectedFile || '';
+  const selectedOpt = Array.from(select.options).find((o) => o.value === selected);
+  trigger.textContent = selectedOpt
+    ? selectedOpt.textContent
+    : (selected ? `📄 ${selected}` : 'Choisir un fichier BPMN…');
+  trigger.title = selected || 'Fichier BPMN du projet';
+
+  if (list) {
+    list.querySelectorAll('.pmg-camunda-file-option').forEach((btn) => {
+      btn.classList.toggle('is-selected', btn.getAttribute('data-file') === selected);
+    });
+  }
+  window.pmgCamundaUpdateNavBackBtn();
+};
+
+window.pmgCamundaToggleFileDropdown = function(ev) {
+  if (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+  }
+  const dd = document.getElementById('pmgCamundaFileDropdown');
+  if (!dd) return;
+  const open = dd.hasAttribute('hidden');
+  if (open) {
+    dd.removeAttribute('hidden');
+    window.pmgCamundaFilterFileList();
+    const search = document.getElementById('pmgCamundaFileSearch');
+    if (search) {
+      search.value = '';
+      setTimeout(() => { try { search.focus(); } catch (_) {} }, 0);
+    }
+  } else {
+    dd.setAttribute('hidden', '');
+  }
+};
+
+window.pmgCamundaCloseFileDropdown = function() {
+  const dd = document.getElementById('pmgCamundaFileDropdown');
+  if (dd) dd.setAttribute('hidden', '');
+};
+
+window.pmgCamundaFilterFileList = function() {
+  const search = document.getElementById('pmgCamundaFileSearch');
+  const list = document.getElementById('pmgCamundaFileList');
+  const select = document.getElementById('pmgCamundaFileSelect');
+  if (!list || !select) return;
+
+  const q = String(search && search.value || '').trim().toLowerCase();
+  const selected = select.value || window.pmgCamundaSelectedFile || '';
+  const options = Array.from(select.options).filter((o) => o.value);
+
+  list.innerHTML = '';
+  const filtered = options.filter((o) => {
+    if (!q) return true;
+    return String(o.textContent || '').toLowerCase().includes(q)
+      || String(o.value || '').toLowerCase().includes(q);
+  });
+
+  if (!filtered.length) {
+    list.innerHTML = '<li class="pmg-camunda-file-empty">Aucun fichier correspondant</li>';
+    return;
+  }
+
+  filtered.forEach((opt) => {
+    const li = document.createElement('li');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'pmg-camunda-file-option'
+      + (opt.value === selected ? ' is-selected' : '');
+    btn.setAttribute('data-file', opt.value);
+    btn.textContent = opt.textContent;
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      window.pmgCamundaSelectFileFromPicker(opt.value);
+    };
+    li.appendChild(btn);
+    list.appendChild(li);
+  });
+};
+
+window.pmgCamundaSelectFileFromPicker = function(fileName) {
+  if (!fileName) return;
+  const select = document.getElementById('pmgCamundaFileSelect');
+  if (!select || !Array.from(select.options).some((o) => o.value === fileName)) return;
+  // Sélection manuelle = nouveau point d'entrée (reset pile de navigation)
+  window.pmgCamundaNavStack = [];
+  select.value = fileName;
+  window.pmgCamundaSelectedFile = fileName;
+  window.pmgCamundaCloseFileDropdown();
+  window.pmgCamundaSyncFilePickerUI();
+  if (!window._pmgCamundaSuppressSelectChange && !window._pmgOpeningCamundaFromSummary) {
+    window.pmgCamundaLoadSelectedFile();
+  }
 };
 
 window.pmgCamundaPopulateFileSelect = function(forceParentDefault = false) {
@@ -726,6 +851,8 @@ window.pmgCamundaPopulateFileSelect = function(forceParentDefault = false) {
     if (!entries.length) {
       select.innerHTML = '<option value="">Aucun fichier BPMN importé</option>';
       window.pmgCamundaSelectedFile = null;
+      window.pmgCamundaSyncFilePickerUI();
+      window.pmgCamundaFilterFileList();
       return;
     }
 
@@ -741,12 +868,14 @@ window.pmgCamundaPopulateFileSelect = function(forceParentDefault = false) {
       if (!entry) return;
       const opt = document.createElement('option');
       opt.value = entry.fileName;
-      opt.textContent = isParent ? `🏛️ [Père] ${entry.fileName}` : `📄 ${entry.fileName}`;
+      opt.textContent = window.pmgCamundaGetFileLabel(entry.fileName, isParent);
       if (entry.fileName === preferred) opt.selected = true;
       select.appendChild(opt);
     });
 
     window.pmgCamundaSelectedFile = select.value || preferred || (items[0] && items[0].entry ? items[0].entry.fileName : null);
+    window.pmgCamundaSyncFilePickerUI();
+    window.pmgCamundaFilterFileList();
   } finally {
     window._pmgCamundaSuppressSelectChange = false;
   }
@@ -755,6 +884,584 @@ window.pmgCamundaPopulateFileSelect = function(forceParentDefault = false) {
 window.pmgCamundaGetViewerCtor = function() {
   return window.BpmnNavigatedViewer || window.BpmnJS || null;
 };
+
+/** Résout le fichier BPMN cible d'un Call Activity (calledElement → processCatalog). */
+window.pmgCamundaResolveCallTarget = function(element) {
+  if (!element) return null;
+  const bo = element.businessObject || null;
+  const elementId = element.id || '';
+  let calledElement = '';
+  let callName = (bo && bo.name) || elementId;
+
+  if (bo) {
+    calledElement = bo.calledElement || '';
+    try {
+      const ext = bo.extensionElements;
+      const vals = ext && (ext.values || (typeof ext.get === 'function' ? ext.get('values') : null));
+      if (Array.isArray(vals)) {
+        vals.forEach((v) => {
+          if (calledElement || !v) return;
+          const t = String(v.$type || '');
+          if (/calledElement/i.test(t) || v.processId) {
+            calledElement = v.processId || calledElement;
+          }
+        });
+      }
+    } catch (_) {}
+  }
+
+  const batch = window.pmgBatchResult;
+  const acts = (batch && batch.structuredActivities)
+    || window.pmgTempSubprocesses
+    || window.pmgActivities
+    || [];
+  const act = acts.find((a) => a && (a.id === elementId || a.bpmnElementId === elementId));
+  if (act) {
+    if (!calledElement) calledElement = act.calledElement || '';
+    callName = act.name || callName;
+  }
+
+  const catalog = batch && batch.processCatalog;
+  let fileName = '';
+  let processId = calledElement || '';
+  if (calledElement && catalog && typeof catalog.get === 'function') {
+    let proc = catalog.get(calledElement);
+    if (!proc) {
+      // Match souple (id / name)
+      for (const [k, v] of catalog.entries()) {
+        if (!v) continue;
+        if (String(k) === calledElement
+          || String(v.id || '') === calledElement
+          || String(v.name || '') === calledElement
+          || String(v.processId || '') === calledElement) {
+          proc = v;
+          processId = k;
+          break;
+        }
+      }
+    }
+    if (proc) {
+      fileName = proc.fileName || '';
+      processId = proc.id || processId;
+    }
+  }
+
+  if (!fileName && calledElement) {
+    const entries = window.pmgCurrentFileEntries || [];
+    const hit = entries.find((e) => {
+      const fn = String(e.fileName || e.name || '');
+      return fn === calledElement
+        || fn.replace(/\.bpmn$/i, '') === calledElement
+        || fn.toLowerCase().includes(String(calledElement).toLowerCase());
+    });
+    if (hit) fileName = hit.fileName || hit.name || '';
+  }
+
+  // Dernier recours : activité enfant du call dans le lot → fileName du sous-processus
+  if (!fileName && act && act.uniqueId) {
+    const child = acts.find((a) => a && a.parentId === act.uniqueId && a.fileName && a.fileName !== act.fileName);
+    if (child) fileName = child.fileName;
+  }
+
+  return {
+    elementId,
+    callName,
+    calledElement: calledElement || processId || '',
+    fileName: fileName || ''
+  };
+};
+
+/** Navigue vers un fichier BPMN (met à jour le sélecteur + charge le diagramme). */
+window.pmgCamundaNavigateToFile = async function(fileName, opts) {
+  const options = opts || {};
+  if (!fileName) return false;
+
+  const select = document.getElementById('pmgCamundaFileSelect');
+  const entries = window.pmgCurrentFileEntries || [];
+  const exists = entries.some((e) => e && e.fileName === fileName);
+  if (!exists) return false;
+
+  // S'assurer que le fichier est dans les options du projet courant
+  if (select && !Array.from(select.options).some((o) => o.value === fileName)) {
+    // Élargir au projet qui contient le fichier, ou lister tout
+    const batch = window.pmgBatchResult;
+    const roots = (batch && batch.rootProcesses) || [];
+    let foundProj = null;
+    roots.forEach((r) => {
+      if (foundProj) return;
+      const files = window.pmgCamundaGetProjectFileEntries(r.id);
+      if (files.some((it) => it.entry && it.entry.fileName === fileName)) foundProj = r.id;
+    });
+    if (foundProj) {
+      window.pmgCamundaSelectedProject = foundProj;
+      const projSelect = document.getElementById('pmgCamundaProjectSelect');
+      if (projSelect) projSelect.value = foundProj;
+    }
+    window.pmgCamundaPopulateFileSelect(false);
+  }
+
+  if (select && !Array.from(select.options).some((o) => o.value === fileName)) {
+    // Forcer l'ajout temporaire
+    const opt = document.createElement('option');
+    opt.value = fileName;
+    opt.textContent = window.pmgCamundaGetFileLabel(fileName, false);
+    select.appendChild(opt);
+  }
+
+  if (options.pushCurrent !== false) {
+    const current = window.pmgCamundaSelectedFile || (select && select.value) || '';
+    if (current && current !== fileName) {
+      window.pmgCamundaNavStack = window.pmgCamundaNavStack || [];
+      window.pmgCamundaNavStack.push({
+        fileName: current,
+        label: options.fromLabel || current
+      });
+    }
+  }
+
+  if (select) select.value = fileName;
+  window.pmgCamundaSelectedFile = fileName;
+  window.pmgCamundaCloseFileDropdown();
+  window.pmgCamundaSyncFilePickerUI();
+
+  const hint = document.getElementById('pmgCamundaSyncHint');
+  if (hint) {
+    const title = options.callName || options.calledElement || '';
+    hint.textContent = title
+      ? `📂 ${fileName} — sous-processus de « ${title} »`
+      : `📂 ${fileName}`;
+  }
+
+  await window.pmgCamundaLoadSelectedFile();
+  return true;
+};
+
+window.pmgCamundaNavigateBack = async function() {
+  const stack = window.pmgCamundaNavStack || [];
+  if (!stack.length) return;
+  const prev = stack.pop();
+  window.pmgCamundaUpdateNavBackBtn();
+  if (!prev || !prev.fileName) return;
+  await window.pmgCamundaNavigateToFile(prev.fileName, {
+    pushCurrent: false,
+    callName: prev.label || ''
+  });
+};
+
+window.pmgCamundaActiveCallLink = null; // { elementId, target, io }
+
+window.pmgCamundaEscHtml = function(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+};
+
+window.pmgCamundaHideCallLink = function() {
+  const ov = document.getElementById('pmgCamundaCallLinkOverlay');
+  if (ov) ov.remove();
+  window.pmgCamundaHideIoPopup();
+  window.pmgCamundaActiveCallLink = null;
+};
+
+window.pmgCamundaHideIoPopup = function() {
+  const pop = document.getElementById('pmgCamundaIoPopup');
+  if (pop) pop.remove();
+  const veil = document.getElementById('pmgCamundaIoVeil');
+  if (veil) veil.remove();
+};
+
+window.pmgCamundaGetElementTypeLabel = function(element) {
+  const bo = element && element.businessObject;
+  const raw = String((bo && bo.$type) || element.type || '').replace(/^bpmn:/i, '');
+  const map = {
+    CallActivity: 'Call Activity',
+    UserTask: 'User Task',
+    ServiceTask: 'Service Task',
+    ScriptTask: 'Script Task',
+    BusinessRuleTask: 'Business Rule Task',
+    ManualTask: 'Manual Task',
+    SendTask: 'Send Task',
+    ReceiveTask: 'Receive Task',
+    Task: 'Task',
+    SubProcess: 'Sub-Process',
+    StartEvent: 'Start Event',
+    EndEvent: 'End Event',
+    IntermediateThrowEvent: 'Intermediate Event',
+    IntermediateCatchEvent: 'Intermediate Event',
+    BoundaryEvent: 'Boundary Event',
+    ExclusiveGateway: 'Exclusive Gateway',
+    ParallelGateway: 'Parallel Gateway',
+    InclusiveGateway: 'Inclusive Gateway',
+    EventBasedGateway: 'Event Gateway'
+  };
+  return map[raw] || raw || 'Élément';
+};
+
+window.pmgCamundaIsInteractiveElement = function(element) {
+  if (!element || element.waypoints) return false;
+  const t = String(element.type || '') + ' ' + String((element.businessObject && element.businessObject.$type) || '');
+  if (/Process|Collaboration|Participant|SequenceFlow|MessageFlow|Association|TextAnnotation|Group|Label|DataStore|DataObject/i.test(t)) {
+    return false;
+  }
+  return /Task|Activity|Event|Gateway|callActivity|subProcess/i.test(t);
+};
+
+/** Inputs / Outputs depuis le lot PMG (+ fallback BO bpmn-js). */
+window.pmgCamundaResolveElementIo = function(element) {
+  if (!element) return null;
+  const elementId = element.id || '';
+  const bo = element.businessObject || null;
+  const name = (bo && bo.name) || elementId;
+  const typeLabel = window.pmgCamundaGetElementTypeLabel(element);
+
+  const batch = window.pmgBatchResult;
+  const acts = (batch && batch.structuredActivities)
+    || window.pmgTempSubprocesses
+    || window.pmgActivities
+    || [];
+  const currentFile = window.pmgCamundaSelectedFile || '';
+  let act = acts.find((a) => a && a.id === elementId && (!currentFile || !a.fileName || a.fileName === currentFile));
+  if (!act) act = acts.find((a) => a && a.id === elementId);
+
+  let inputs = Array.isArray(act && act.inputs) ? act.inputs.slice() : [];
+  let outputs = Array.isArray(act && act.outputs) ? act.outputs.slice() : [];
+
+  // Fallback : lire zeebe/camunda depuis le businessObject
+  if ((!inputs.length && !outputs.length) && bo && bo.extensionElements) {
+    try {
+      const vals = bo.extensionElements.values
+        || (typeof bo.extensionElements.get === 'function' ? bo.extensionElements.get('values') : [])
+        || [];
+      vals.forEach((v) => {
+        if (!v) return;
+        const vt = String(v.$type || '');
+        if (/ioMapping/i.test(vt) && Array.isArray(v.inputParameters || v.get?.('inputParameters'))) {
+          const ins = v.inputParameters || v.get('inputParameters') || [];
+          ins.forEach((p) => {
+            const src = p.source || '';
+            const tgt = p.target || '';
+            const label = tgt || src;
+            if (label) inputs.push(label);
+          });
+          const outs = v.outputParameters || v.get?.('outputParameters') || [];
+          outs.forEach((p) => {
+            const src = p.source || '';
+            const tgt = p.target || '';
+            const label = tgt || src;
+            if (label) outputs.push(label);
+          });
+        }
+        if (/ioMapping/i.test(vt)) {
+          (v.inputs || []).forEach((p) => {
+            const label = (p.target || p.source || '').trim();
+            if (label) inputs.push(label);
+          });
+          (v.outputs || []).forEach((p) => {
+            const label = (p.target || p.source || '').trim();
+            if (label) outputs.push(label);
+          });
+        }
+      });
+    } catch (_) {}
+  }
+
+  const uniq = (arr) => Array.from(new Set(arr.map((x) => String(x || '').trim()).filter(Boolean)));
+  return {
+    elementId,
+    name,
+    typeLabel,
+    inputs: uniq(inputs),
+    outputs: uniq(outputs),
+    entity: (act && act.entity) || '',
+    userGroup: (act && act.userGroup) || '',
+    calledElement: (act && act.calledElement) || (bo && bo.calledElement) || ''
+  };
+};
+
+window.pmgCamundaPositionCallLink = function() {
+  const state = window.pmgCamundaActiveCallLink;
+  const ov = document.getElementById('pmgCamundaCallLinkOverlay');
+  const viewer = window.pmgCamundaViewerInstance;
+  const canvasEl = document.getElementById('pmgCamundaViewerCanvas');
+  if (!viewer || typeof viewer.get !== 'function' || !canvasEl) return;
+  if (!state) return;
+  try {
+    const elementRegistry = viewer.get('elementRegistry');
+    const el = elementRegistry.get(state.elementId);
+    if (!el) {
+      window.pmgCamundaHideCallLink();
+      return;
+    }
+    const gfx = elementRegistry.getGraphics(el);
+    if (!gfx) return;
+    const bbox = gfx.getBoundingClientRect();
+    const crect = canvasEl.getBoundingClientRect();
+    const relLeft = bbox.left - crect.left;
+    const relTop = bbox.top - crect.top;
+    const relRight = relLeft + bbox.width;
+    const midY = relTop + bbox.height / 2;
+
+    // Barre d'actions : au-dessus de l'activité (ne la masque pas)
+    if (ov) {
+      ov.style.left = `${Math.round(relLeft + bbox.width / 2)}px`;
+      ov.style.top = `${Math.round(relTop - 6)}px`;
+    }
+
+    // Mini popup I/O : à droite de l'activité (ou à gauche si manque de place)
+    const pop = document.getElementById('pmgCamundaIoPopup');
+    if (pop) {
+      const popW = pop.offsetWidth || 220;
+      const gap = 12;
+      const spaceRight = crect.width - relRight;
+      const placeLeft = spaceRight < popW + gap && relLeft > popW + gap;
+      pop.classList.toggle('pmg-camunda-io-popup--left', placeLeft);
+      pop.classList.toggle('pmg-camunda-io-popup--right', !placeLeft);
+      if (placeLeft) {
+        pop.style.left = `${Math.round(relLeft - gap)}px`;
+      } else {
+        pop.style.left = `${Math.round(relRight + gap)}px`;
+      }
+      pop.style.top = `${Math.round(midY)}px`;
+    }
+  } catch (_) {}
+};
+
+/**
+ * Clic élément → barre d'actions (Ouvrir sous-processus + Inputs/Outputs).
+ * Aucune navigation / popup tant que l'utilisateur ne clique pas une action.
+ */
+window.pmgCamundaShowElementActions = function(element) {
+  if (!element || !window.pmgCamundaIsInteractiveElement(element)) return;
+
+  const isCall = /callActivity/i.test(
+    String(element.type || '') + ' ' + String((element.businessObject && element.businessObject.$type) || '')
+  );
+  const callTarget = isCall ? window.pmgCamundaResolveCallTarget(element) : null;
+  const ioInfo = window.pmgCamundaResolveElementIo(element);
+
+  window.pmgCamundaFocusElement(element.id);
+  window.pmgCamundaHideCallLink();
+
+  const canvasEl = document.getElementById('pmgCamundaViewerCanvas');
+  if (!canvasEl) return;
+  if (getComputedStyle(canvasEl).position === 'static') {
+    canvasEl.style.position = 'relative';
+  }
+
+  const ov = document.createElement('div');
+  ov.id = 'pmgCamundaCallLinkOverlay';
+  ov.className = 'pmg-camunda-call-link-overlay pmg-camunda-actions-bar';
+  ov.setAttribute('role', 'toolbar');
+  ov.setAttribute('aria-label', 'Actions élément BPMN');
+
+  const esc = window.pmgCamundaEscHtml;
+
+  // Chip Inputs / Outputs
+  const ioBtn = document.createElement('button');
+  ioBtn.type = 'button';
+  ioBtn.className = 'pmg-camunda-call-link pmg-camunda-action-chip pmg-camunda-action-chip--io';
+  const inCount = (ioInfo && ioInfo.inputs.length) || 0;
+  const outCount = (ioInfo && ioInfo.outputs.length) || 0;
+  ioBtn.innerHTML = `<span class="pmg-camunda-call-link-icon" aria-hidden="true">⇄</span>`
+    + `<span class="pmg-camunda-call-link-text">Inputs / Outputs</span>`
+    + `<span class="pmg-camunda-action-count">${inCount + outCount}</span>`;
+  ioBtn.title = 'Voir les inputs et outputs';
+  ioBtn.onclick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    window.pmgCamundaShowIoPopup(element, ioInfo);
+  };
+  ov.appendChild(ioBtn);
+
+  // Chip Ouvrir (Call Activity uniquement)
+  if (isCall && callTarget) {
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    const shortFile = callTarget.fileName
+      ? String(callTarget.fileName).replace(/^.*[\\/]/, '')
+      : '';
+    const label = callTarget.callName || callTarget.calledElement || 'sous-processus';
+    openBtn.className = 'pmg-camunda-call-link pmg-camunda-action-chip pmg-camunda-action-chip--open'
+      + (callTarget.fileName ? '' : ' is-disabled');
+    if (callTarget.fileName) {
+      openBtn.innerHTML = `<span class="pmg-camunda-call-link-icon" aria-hidden="true">↗</span>`
+        + `<span class="pmg-camunda-call-link-text">Ouvrir <strong>${esc(label)}</strong></span>`
+        + (shortFile ? `<span class="pmg-camunda-call-link-file">${esc(shortFile)}</span>` : '');
+      openBtn.title = `Ouvrir le sous-processus : ${callTarget.fileName}`;
+      openBtn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        window.pmgCamundaFollowCallLink(callTarget);
+      };
+    } else {
+      openBtn.innerHTML = `<span class="pmg-camunda-call-link-icon">⚠️</span>`
+        + `<span class="pmg-camunda-call-link-text">${callTarget.calledElement
+          ? `Introuvable : ${esc(callTarget.calledElement)}`
+          : 'Sans calledElement'}</span>`;
+      openBtn.disabled = true;
+    }
+    ov.appendChild(openBtn);
+  }
+
+  ov.addEventListener('mousedown', (e) => e.stopPropagation());
+  ov.addEventListener('click', (e) => e.stopPropagation());
+  canvasEl.appendChild(ov);
+
+  window.pmgCamundaActiveCallLink = {
+    elementId: element.id,
+    target: callTarget,
+    io: ioInfo
+  };
+  window.pmgCamundaPositionCallLink();
+
+  const hint = document.getElementById('pmgCamundaSyncHint');
+  if (hint) {
+    const parts = ['Actions affichées'];
+    parts.push('⇄ Inputs/Outputs');
+    if (isCall) parts.push('↗ Ouvrir sous-processus');
+    hint.textContent = parts.join(' · ');
+  }
+};
+
+/**
+ * Mini popup Inputs / Outputs à côté de l'activité (ne la masque pas).
+ * L'activité reste visible avec son animation de focus.
+ */
+window.pmgCamundaShowIoPopup = function(element, ioInfo) {
+  const info = ioInfo || window.pmgCamundaResolveElementIo(element);
+  if (!info) return;
+
+  window.pmgCamundaHideIoPopup();
+  const canvasEl = document.getElementById('pmgCamundaViewerCanvas');
+  if (!canvasEl) return;
+  if (getComputedStyle(canvasEl).position === 'static') {
+    canvasEl.style.position = 'relative';
+  }
+
+  const esc = window.pmgCamundaEscHtml;
+  const chipList = (items, kind) => {
+    if (!items.length) {
+      return `<div class="pmg-camunda-io-empty">—</div>`;
+    }
+    return `<ul class="pmg-camunda-io-chips">${items.map((v) =>
+      `<li class="pmg-camunda-io-chip pmg-camunda-io-chip--${kind}"><code>${esc(v)}</code></li>`
+    ).join('')}</ul>`;
+  };
+
+  const pop = document.createElement('div');
+  pop.id = 'pmgCamundaIoPopup';
+  pop.className = 'pmg-camunda-io-popup pmg-camunda-io-popup--mini';
+  pop.setAttribute('role', 'dialog');
+  pop.setAttribute('aria-label', 'Inputs et Outputs');
+  pop.innerHTML = `
+    <header class="pmg-camunda-io-popup-head pmg-camunda-io-popup-head--mini">
+      <span class="pmg-camunda-io-mini-title">⇄ I/O</span>
+      <button type="button" class="pmg-camunda-io-close" title="Fermer" aria-label="Fermer">✕</button>
+    </header>
+    <div class="pmg-camunda-io-popup-body pmg-camunda-io-popup-body--mini">
+      <section class="pmg-camunda-io-col pmg-camunda-io-col--in">
+        <div class="pmg-camunda-io-col-head">
+          <span>In</span>
+          <span class="pmg-camunda-io-badge">${info.inputs.length}</span>
+        </div>
+        ${chipList(info.inputs, 'in')}
+      </section>
+      <section class="pmg-camunda-io-col pmg-camunda-io-col--out">
+        <div class="pmg-camunda-io-col-head">
+          <span>Out</span>
+          <span class="pmg-camunda-io-badge">${info.outputs.length}</span>
+        </div>
+        ${chipList(info.outputs, 'out')}
+      </section>
+    </div>
+  `;
+
+  pop.querySelector('.pmg-camunda-io-close').onclick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    window.pmgCamundaHideIoPopup();
+  };
+  pop.addEventListener('mousedown', (e) => e.stopPropagation());
+  pop.addEventListener('click', (e) => e.stopPropagation());
+
+  canvasEl.appendChild(pop);
+  window.pmgCamundaPositionCallLink();
+
+  requestAnimationFrame(() => {
+    pop.classList.add('is-open');
+  });
+};
+
+window.pmgCamundaFollowCallLink = async function(target) {
+  const t = target || (window.pmgCamundaActiveCallLink && window.pmgCamundaActiveCallLink.target);
+  window.pmgCamundaHideCallLink();
+  if (!t || !t.fileName) return;
+  if (t.fileName === window.pmgCamundaSelectedFile) {
+    const hint = document.getElementById('pmgCamundaSyncHint');
+    if (hint) hint.textContent = `📂 Déjà sur ${t.fileName}`;
+    return;
+  }
+  await window.pmgCamundaNavigateToFile(t.fileName, {
+    callName: t.callName,
+    calledElement: t.calledElement,
+    fromLabel: window.pmgCamundaSelectedFile || '',
+    pushCurrent: true
+  });
+};
+
+/** @deprecated alias */
+window.pmgCamundaShowCallLink = function(element) {
+  window.pmgCamundaShowElementActions(element);
+};
+window.pmgCamundaOpenCallActivity = function(element) {
+  window.pmgCamundaShowElementActions(element);
+};
+
+window.pmgCamundaBindViewerInteractions = function(viewer) {
+  if (!viewer || typeof viewer.get !== 'function') return;
+  try {
+    const eventBus = viewer.get('eventBus');
+    const canvas = viewer.get('canvas');
+    const elementRegistry = viewer.get('elementRegistry');
+    if (!eventBus) return;
+
+    window.pmgCamundaHideCallLink();
+
+    if (elementRegistry && canvas) {
+      elementRegistry.forEach((el) => {
+        if (window.pmgCamundaIsInteractiveElement(el)) {
+          try { canvas.addMarker(el.id, 'bpmn-call-drillable'); } catch (_) {}
+        }
+      });
+    }
+
+    eventBus.on('element.click', (e) => {
+      const el = e && e.element;
+      if (!el || el.waypoints) return;
+      if (window.pmgCamundaIsInteractiveElement(el)) {
+        window.pmgCamundaShowElementActions(el);
+      } else {
+        window.pmgCamundaHideCallLink();
+      }
+    });
+
+    const reposition = () => window.pmgCamundaPositionCallLink();
+    eventBus.on('canvas.viewbox.changed', reposition);
+    eventBus.on('canvas.resized', reposition);
+  } catch (err) {
+    console.warn('Bind interactions Camunda PMG:', err);
+  }
+};
+
+// Fermer le dropdown fichier au clic extérieur
+if (!window._pmgCamundaFilePickerDocBound) {
+  window._pmgCamundaFilePickerDocBound = true;
+  document.addEventListener('click', (e) => {
+    const picker = document.getElementById('pmgCamundaFilePicker');
+    const dd = document.getElementById('pmgCamundaFileDropdown');
+    if (!picker || !dd || dd.hasAttribute('hidden')) return;
+    if (!picker.contains(e.target)) window.pmgCamundaCloseFileDropdown();
+  });
+}
 
 window.pmgCamundaPendingFocusId = null;
 window.pmgCamundaFocusedElementId = null;
@@ -776,6 +1483,7 @@ window.pmgCamundaLoadSelectedFile = async function() {
   const entry = entries.find((e) => e.fileName === fileName) || entries[0];
 
   // Détacher l'ancienne instance AVANT clearFocus pour éviter .get() sur un viewer détruit
+  window.pmgCamundaHideCallLink();
   const prevViewer = window.pmgCamundaViewerInstance;
   window.pmgCamundaViewerInstance = null;
   window.pmgCamundaFocusedElementId = null;
@@ -830,6 +1538,8 @@ window.pmgCamundaLoadSelectedFile = async function() {
       if (typeof canvas.resized === 'function') canvas.resized();
     } catch (_) {}
     canvas.zoom('fit-viewport');
+    window.pmgCamundaBindViewerInteractions(viewer);
+    window.pmgCamundaSyncFilePickerUI();
 
     const pending = window.pmgCamundaPendingFocusId;
     window.pmgCamundaPendingFocusId = null;
@@ -881,6 +1591,7 @@ window.pmgCamundaZoomFit = function() {
 
 window.pmgCamundaClearFocus = function() {
   window.pmgCamundaFocusedElementId = null;
+  window.pmgCamundaHideCallLink();
   const canvasEl = document.getElementById('pmgCamundaViewerCanvas');
   if (canvasEl) canvasEl.classList.remove('bpmn-canvas-focused');
 
@@ -4911,12 +5622,27 @@ const PMG_TYPE_META = {
   'businessruletask': { label: 'Business Rule Task', icon: '📋', color: '#6366f1', category: 'auto' },
   'sendtask': { label: 'Send Task', icon: '📤', color: '#14b8a6', category: 'auto' },
   'receivetask': { label: 'Receive Task', icon: '📥', color: '#0ea5e9', category: 'auto' },
-  'task': { label: 'Task (Générique)', icon: '📄', color: '#64748b', category: 'other' }
+  'task': { label: 'Task (Générique)', icon: '📄', color: '#64748b', category: 'other' },
+  'intermediatecatchevent': { label: 'Catch Event', icon: '◯', color: '#0ea5e9', category: 'event' },
+  'intermediatethrowevent': { label: 'Throw Event', icon: '⬤', color: '#0284c7', category: 'event' },
+  'messagecatchevent': { label: 'Message Catch Event', icon: '✉️', color: '#0ea5e9', category: 'event' },
+  'messagethrowevent': { label: 'Message Throw Event', icon: '📤', color: '#0369a1', category: 'event' }
 };
+
+/** Types BPMN extraits pour PMG (tâches + call + events intermédiaires). */
+window.PMG_EXTRACTABLE_BPMN_LOCALNAMES = [
+  'usertask', 'servicetask', 'manualtask', 'scripttask', 'sendtask', 'receivetask',
+  'businessruletask', 'task', 'callactivity', 'subprocess',
+  'intermediatecatchevent', 'intermediatethrowevent'
+];
 
 window.getPmgTypeKey = function(rawType) {
   if (!rawType) return 'task';
   const t = String(rawType).toLowerCase().replace(/[^a-z]/g, '');
+  if (t.includes('messagecatch') || (t.includes('catch') && t.includes('message'))) return 'messagecatchevent';
+  if (t.includes('messagethrow') || (t.includes('throw') && t.includes('message'))) return 'messagethrowevent';
+  if (t.includes('catch') && t.includes('event')) return 'intermediatecatchevent';
+  if (t.includes('throw') && t.includes('event')) return 'intermediatethrowevent';
   if (t.includes('user')) return 'usertask';
   if (t.includes('call')) return 'callactivity';
   if (t.includes('sous') || t.includes('sub')) return 'subprocess';
@@ -5110,7 +5836,7 @@ window.selectPmgPreset = function(preset) {
       // Uniquement User Task — pas Manual / Call / Sous-processus
       window.pmgTypeFilters[key] = (key === 'usertask');
     } else if (preset === 'automations') {
-      window.pmgTypeFilters[key] = (meta.category === 'auto' || meta.category === 'sub');
+      window.pmgTypeFilters[key] = (meta.category === 'auto' || meta.category === 'sub' || meta.category === 'event');
     }
   });
   window.renderPmgTypeFilterBar();
@@ -7133,10 +7859,15 @@ window.detectBpmnElementType = function(el, fallbackName) {
     return 'servicetask';
   }
 
-  // F. Send / Receive
-  if (el.querySelector('messageEventDefinition, bpmn\\:messageEventDefinition')) {
-    return 'sendtask';
+  // F. Events intermédiaires (ne pas confondre avec Send Task)
+  if (rawLn === 'intermediatecatchevent' || rawLn === 'intermediatethrowevent') {
+    const hasMsg = !!el.querySelector('messageEventDefinition, bpmn\\:messageEventDefinition');
+    if (rawLn === 'intermediatecatchevent') return hasMsg ? 'messagecatchevent' : 'intermediatecatchevent';
+    return hasMsg ? 'messagethrowevent' : 'intermediatethrowevent';
   }
+
+  // G. Send / Receive tasks (pas les events)
+  if (rawLn === 'sendtask' || rawLn === 'receivetask') return rawLn;
 
   return rawLn;
 };
@@ -7304,8 +8035,17 @@ window.parseBpmnBatchForPmg = function(fileEntries) {
     'businessruletask': 'Business Rule Task',
     'task': 'Task (Générique)',
     'callactivity': 'Call Activity',
-    'subprocess': 'Sous-processus'
+    'subprocess': 'Sous-processus',
+    'intermediatecatchevent': 'Intermediate Catch Event',
+    'intermediatethrowevent': 'Intermediate Throw Event',
+    'messagecatchevent': 'Message Catch Event',
+    'messagethrowevent': 'Message Throw Event'
   };
+  const EXTRACTABLE = window.PMG_EXTRACTABLE_BPMN_LOCALNAMES || [
+    'usertask', 'servicetask', 'manualtask', 'scripttask', 'sendtask', 'receivetask',
+    'businessruletask', 'task', 'callactivity', 'subprocess',
+    'intermediatecatchevent', 'intermediatethrowevent'
+  ];
 
   fileEntries.forEach(entry => {
     try {
@@ -7421,7 +8161,7 @@ window.parseBpmnBatchForPmg = function(fileEntries) {
             endEventIds.add(id);
             return;
           }
-          if (!['usertask', 'servicetask', 'manualtask', 'scripttask', 'sendtask', 'receivetask', 'businessruletask', 'task', 'callactivity', 'subprocess'].includes(ln)) return;
+          if (!EXTRACTABLE.includes(ln)) return;
           activityNodeNames.set(id, el.getAttribute('name') || id);
         });
 
@@ -7997,8 +8737,11 @@ window.parseBpmnBatchForPmg = function(fileEntries) {
 
           const rawLocalName = (el.localName || '').toLowerCase();
 
-          if (['usertask', 'servicetask', 'manualtask', 'scripttask', 'sendtask', 'receivetask', 'businessruletask', 'task', 'callactivity', 'subprocess'].includes(rawLocalName)) {
-            const localName = window.detectBpmnElementType(el, rawLocalName);
+          if (EXTRACTABLE.includes(rawLocalName)) {
+            const isEvent = rawLocalName === 'intermediatecatchevent' || rawLocalName === 'intermediatethrowevent';
+            const localName = isEvent
+              ? window.detectBpmnElementType(el, rawLocalName)
+              : window.detectBpmnElementType(el, rawLocalName);
             const actId = el.getAttribute('id') || `act_${activities.length + 1}`;
             const actName = el.getAttribute('name') || actId;
 
@@ -8053,6 +8796,8 @@ window.parseBpmnBatchForPmg = function(fileEntries) {
             let realizationMode = 'Manuelle';
             if (localName === 'callactivity' || localName === 'subprocess') {
               realizationMode = 'Call Activity';
+            } else if (['messagecatchevent', 'messagethrowevent', 'intermediatecatchevent', 'intermediatethrowevent'].includes(localName) || isEvent) {
+              realizationMode = localName.includes('throw') ? 'Throw Event' : 'Catch Event';
             } else if (['servicetask', 'scripttask', 'businessruletask', 'sendtask'].includes(localName)) {
               realizationMode = 'Automatique';
             } else if (localName === 'usertask' || localName === 'manualtask') {
@@ -9620,8 +10365,17 @@ function extractPmgActivities(xmlDoc) {
     'receivetask': 'Receive Task',
     'businessruletask': 'Business Rule Task',
     'task': 'Task (Générique)',
-    'callactivity': 'Call Activity'
+    'callactivity': 'Call Activity',
+    'intermediatecatchevent': 'Intermediate Catch Event',
+    'intermediatethrowevent': 'Intermediate Throw Event',
+    'messagecatchevent': 'Message Catch Event',
+    'messagethrowevent': 'Message Throw Event'
   };
+  const EXTRACTABLE_SIMPLE = window.PMG_EXTRACTABLE_BPMN_LOCALNAMES || [
+    'usertask', 'servicetask', 'manualtask', 'scripttask', 'sendtask', 'receivetask',
+    'businessruletask', 'task', 'callactivity', 'subprocess',
+    'intermediatecatchevent', 'intermediatethrowevent'
+  ];
   
   const allElements = xmlDoc.getElementsByTagName('*');
   
@@ -9644,7 +10398,7 @@ function extractPmgActivities(xmlDoc) {
 
     const rawLocalName = el.localName ? el.localName.toLowerCase() : '';
     
-    if (['usertask', 'servicetask', 'manualtask', 'scripttask', 'sendtask', 'receivetask', 'businessruletask', 'task', 'callactivity'].includes(rawLocalName)) {
+    if (EXTRACTABLE_SIMPLE.includes(rawLocalName)) {
       const localName = window.detectBpmnElementType(el, rawLocalName);
       const id = el.getAttribute('id') || '';
       const name = el.getAttribute('name') || '';
@@ -11096,7 +11850,10 @@ window.exportPmgExcel = function(options) {
   let processId = document.getElementById('pmgProcessIdStep')?.value || document.getElementById('pmgProcessId')?.value || 'matrice_pmg';
   let owner = document.getElementById('pmgProcessOwnerStep')?.value || document.getElementById('pmgProcessOwner')?.value || 'Direction Métier';
   let exporter = document.getElementById('pmgExporterStep')?.value || document.getElementById('pmgExporter')?.value || 'Équipe PMG';
-  let badges = document.getElementById('pmgProjectBadgesStep')?.value || 'CDD / CPE / SGP / SP0 / DMN';
+  let platformVersion = document.getElementById('pmgPlatformVersionStep')?.value
+    || document.getElementById('pmgPlatformVersion')?.value
+    || '';
+  let badges = document.getElementById('pmgProjectBadgesStep')?.value || '';
 
   if (scopeSet && roots.length === 1) {
     const rid = roots[0].id;
@@ -11108,6 +11865,7 @@ window.exportPmgExcel = function(options) {
     if (meta.id) processId = meta.id;
     if (meta.owner) owner = meta.owner;
     if (meta.exporter) exporter = meta.exporter;
+    if (meta.platformVersion) platformVersion = meta.platformVersion;
     if (meta.badges) badges = meta.badges;
   } else if (!scopeSet && typeof window.buildPmgMetadataForScope === 'function' && allRoots.length > 1) {
     const meta = window.buildPmgMetadataForScope(window.pmgBatchResult, 'all', activitiesToExport);
@@ -11115,6 +11873,7 @@ window.exportPmgExcel = function(options) {
       if (meta.id) processId = meta.id;
       if (meta.owner) owner = meta.owner;
       if (meta.exporter) exporter = meta.exporter;
+      if (meta.platformVersion) platformVersion = meta.platformVersion;
       if (meta.badges) badges = meta.badges;
     }
   }
@@ -11132,11 +11891,11 @@ window.exportPmgExcel = function(options) {
     const exportMax = Math.max(1, ...activitiesToExport.map(a => a.level || 1));
     hierCount = Math.max(hierCount, exportMax);
   }
-  const metaCols = 8; // Entité, Groupe, In, Out, Mode, Cas, Parent, Commentaire
+  const metaCols = 7; // Entité, Groupe, In, Out, Cas, Parent, Commentaire (Mode fusionné dans hiérarchie)
   const totalCols = hierCount + metaCols;
 
   // DFS Call Activity → contenu complet → frère (lisibilité arborescente)
-  const sortedActivities = (typeof window.orderPmgActivitiesForExcel === 'function')
+  const sortedAll = (typeof window.orderPmgActivitiesForExcel === 'function')
     ? window.orderPmgActivitiesForExcel(activitiesToExport, window.pmgActivityOrderMode || 'flow')
     : window.sortPmgActivities(activitiesToExport, window.pmgActivityOrderMode || 'flow');
 
@@ -11147,7 +11906,7 @@ window.exportPmgExcel = function(options) {
   allActs.forEach(act => {
     if (act.uniqueId) nodeMapByUniqueId.set(act.uniqueId, act);
     if (act.id) nodeMapById.set(act.id, act);
-    if (act.name) nodeMapByName.set(act.name, act);
+    if (act.name) nodeMapByName.set(String(act.name).toLowerCase(), act);
   });
 
   const getAncestors = (act) => {
@@ -11155,7 +11914,9 @@ window.exportPmgExcel = function(options) {
     let currParentId = act.parentId;
     const visited = new Set([act.uniqueId || act.id]);
     while (currParentId) {
-      const parentNode = nodeMapByUniqueId.get(currParentId) || nodeMapById.get(currParentId) || nodeMapByName.get(currParentId);
+      const parentNode = nodeMapByUniqueId.get(currParentId)
+        || nodeMapById.get(currParentId)
+        || nodeMapByName.get(String(currParentId).toLowerCase());
       if (parentNode && !visited.has(parentNode.uniqueId || parentNode.id)) {
         visited.add(parentNode.uniqueId || parentNode.id);
         chain.unshift(parentNode);
@@ -11165,35 +11926,116 @@ window.exportPmgExcel = function(options) {
     return chain;
   };
 
+  // Feuilles uniquement : un Call Activity / sous-processus qui a des enfants dans l'export
+  // ne doit PAS avoir sa propre ligne (sinon redondance N0 + Applicable).
+  const parentRefKeys = new Set();
+  sortedAll.forEach((a) => {
+    if (!a || !a.parentId) return;
+    parentRefKeys.add(String(a.parentId));
+    parentRefKeys.add(String(a.parentId).toLowerCase());
+  });
+  const isParentInExport = (act) => {
+    const keys = [act.uniqueId, act.id, act.name].filter(Boolean).map(String);
+    return keys.some((k) => parentRefKeys.has(k) || parentRefKeys.has(k.toLowerCase()));
+  };
+  const leafOnly = sortedAll.filter((a) => !isParentInExport(a));
+  const sortedActivities = leafOnly.length ? leafOnly : sortedAll;
+
   const levelKey = (i) => 'colN' + i;
+
+  const modeSuffixFor = (node) => {
+    if (!node) return '';
+    const mode = String(node.realizationMode || '').trim();
+    const t = String(node.type || node.typeLabel || '').toLowerCase();
+    if (/call/i.test(mode) || t.includes('call')) return 'call activity';
+    if (t.includes('message') && t.includes('catch')) return 'catch event';
+    if (t.includes('message') && t.includes('throw')) return 'throw event';
+    if (t.includes('catch') && t.includes('event')) return 'catch event';
+    if (t.includes('throw') && t.includes('event')) return 'throw event';
+    if (/catch\s*event/i.test(mode)) return 'catch event';
+    if (/throw\s*event/i.test(mode)) return 'throw event';
+    if (t.includes('user') || t === 'usertask') return 'user task';
+    if (/manuelle/i.test(mode)) return 'user task';
+    if (/auto/i.test(mode) || t.includes('service') || t.includes('script')) return 'automatique';
+    if (/sp0/i.test(mode)) return 'SP0';
+    if (t.includes('sous-processus') || t.includes('subprocess')) return 'call activity';
+    if (mode) return mode.toLowerCase();
+    return 'user task';
+  };
+
+  // Couleurs distinctives par type d'activité (texte + fond léger)
+  const MODE_STYLE = {
+    'call activity': { color: '#6D28D9', bg: '#F5F3FF' },
+    'user task': { color: '#DC2626', bg: '#FEF2F2' },
+    'automatique': { color: '#047857', bg: '#ECFDF5' },
+    'sp0': { color: '#C2410C', bg: '#FFF7ED' },
+    'catch event': { color: '#0284C7', bg: '#F0F9FF' },
+    'throw event': { color: '#0369A1', bg: '#E0F2FE' }
+  };
+  const modeStyleOf = (mode) => {
+    const k = String(mode || '').toLowerCase();
+    if (MODE_STYLE[k]) return MODE_STYLE[k];
+    if (k.includes('call')) return MODE_STYLE['call activity'];
+    if (k.includes('user') || k.includes('manuell')) return MODE_STYLE['user task'];
+    if (k.includes('catch')) return MODE_STYLE['catch event'];
+    if (k.includes('throw') || k.includes('event')) return MODE_STYLE['throw event'];
+    if (k.includes('auto') || k.includes('service') || k.includes('script')) return MODE_STYLE.automatique;
+    if (k.includes('sp0')) return MODE_STYLE.sp0;
+    return { color: '#1E293B', bg: '' };
+  };
+  const modeKeyFromText = (text) => {
+    const m = String(text || '').match(/\(([^)]+)\)\s*$/);
+    return m ? String(m[1]).trim().toLowerCase() : '';
+  };
+
+  const withMode = (name, node) => {
+    const n = excelText(name);
+    if (!n) return '';
+    const m = modeSuffixFor(node);
+    return m ? `${n} (${m})` : n;
+  };
+
+  const isCallLike = (node) => {
+    if (!node) return false;
+    const t = String(node.type || node.typeLabel || '').toLowerCase();
+    const m = String(node.realizationMode || '').toLowerCase();
+    return t.includes('call') || m.includes('call') || t.includes('sous-processus') || t.includes('subprocess');
+  };
 
   const buildLevelCols = (act, parents) => {
     const cols = Array(hierCount).fill('');
+    const modes = Array(hierCount).fill('');
     cols[0] = excelText(act.rootParentName || roots[0].name || 'Processus Principal');
-    const chain = parents.map(p => excelText(p.name)).filter(Boolean);
-    const selfName = excelText(act.name);
-    if (selfName) chain.push(selfName);
+    const chainNodes = parents.concat([act]);
     const slots = hierCount - 1;
-    if (slots <= 0) return cols;
-    if (chain.length <= slots) {
-      for (let i = 0; i < chain.length; i++) cols[i + 1] = chain[i];
+    if (slots <= 0) return { cols, modes };
+    if (chainNodes.length <= slots) {
+      for (let i = 0; i < chainNodes.length; i++) {
+        cols[i + 1] = withMode(chainNodes[i].name, chainNodes[i]);
+        modes[i + 1] = modeSuffixFor(chainNodes[i]);
+      }
     } else {
-      for (let i = 0; i < slots - 1; i++) cols[i + 1] = chain[i];
-      cols[hierCount - 1] = chain.slice(slots - 1).join(' / ');
+      for (let i = 0; i < slots - 1; i++) {
+        cols[i + 1] = withMode(chainNodes[i].name, chainNodes[i]);
+        modes[i + 1] = modeSuffixFor(chainNodes[i]);
+      }
+      const rest = chainNodes.slice(slots - 1);
+      cols[hierCount - 1] = rest.map((n) => withMode(n.name, n)).join(' / ');
+      modes[hierCount - 1] = modeSuffixFor(rest[rest.length - 1]);
     }
-    return cols;
+    return { cols, modes };
   };
 
   const hierTitle = (idx) => {
     if (idx === 0) return 'Briques Primaires';
-    if (idx === 1) return 'Processus Métier Macro';
-    if (idx === hierCount - 1) return 'Tâche Métier';
-    return 'Sous-Processus Métier';
+    if (idx === 1) return 'Processus Métier N0 (Parent)';
+    if (idx === hierCount - 1 && idx > 1) return 'Tâche Métier';
+    return `Sous-Processus Métier N${idx - 1}`;
   };
 
   const actBlocks = sortedActivities.map(act => {
     const parents = getAncestors(act);
-    const levelCols = buildLevelCols(act, parents);
+    const { cols: levelCols, modes: levelModes } = buildLevelCols(act, parents);
 
     const cleanGroup = (typeof window.cleanPmgUserGroupName === 'function')
       ? window.cleanPmgUserGroupName(act.userGroup)
@@ -11204,18 +12046,35 @@ window.exportPmgExcel = function(options) {
       entityVal = entityVal.toUpperCase();
     }
 
-    let modeLabel = excelText(act.realizationMode);
-    if (!modeLabel) {
-      const t = (act.type || '').toLowerCase();
-      if (t.includes('call') || t.includes('sous-processus')) modeLabel = 'Call Activity';
-      else if (t.includes('service') || t.includes('script')) modeLabel = 'Automatique';
-      else modeLabel = 'Manuelle';
-    }
-
-    const inList = Array.from(new Set((act.inputs || []).map(cleanVarName).filter(Boolean)));
-    const outList = Array.from(new Set((act.outputs || []).map(cleanVarName).filter(Boolean)));
-    // compactIo : 1 ligne / activité (I/O dans la cellule) — sinon 1 variable / ligne
+    // I/O = Call Activity du niveau N0 (Parent), pas forcément la feuille
+    const n0Call = parents.find(isCallLike) || (isCallLike(act) ? act : null) || parents[0] || act;
+    const ioSrc = n0Call || act;
+    const inList = Array.from(new Set((ioSrc.inputs || []).map(cleanVarName).filter(Boolean)));
+    const outList = Array.from(new Set((ioSrc.outputs || []).map(cleanVarName).filter(Boolean)));
     const rowCount = compactIo ? 1 : Math.max(inList.length, outList.length, 1);
+
+    const labelApplicable = (node) => {
+      if (!node) return '';
+      const direct = excelText(node.applicableCase);
+      if (direct) return direct;
+      const gw = Array.isArray(node.gatewayConditions) ? node.gatewayConditions : [];
+      if (typeof window.buildPmgApplicableCaseLabel !== 'function') return '';
+      return excelText(window.buildPmgApplicableCaseLabel(
+        gw,
+        node.precedingActivityNames || node.precedingActivityName
+      ));
+    };
+    // Applicable = conditions d'accès des Call Activity parents + feuille (sans doublon)
+    const applicableParts = [];
+    parents.forEach((p) => {
+      const lbl = labelApplicable(p);
+      if (lbl && !applicableParts.includes(lbl)) applicableParts.push(lbl);
+    });
+    {
+      const selfLbl = labelApplicable(act);
+      if (selfLbl && !applicableParts.includes(selfLbl)) applicableParts.push(selfLbl);
+    }
+    const applicableCase = applicableParts.join(' ; ');
 
     const block = {
       entity: entityVal,
@@ -11223,14 +12082,15 @@ window.exportPmgExcel = function(options) {
       inList,
       outList,
       rowCount,
-      mode: modeLabel,
-      applicableCase: excelText(act.applicableCase),
-      // Processus Parent = processus père racine (N0), pas le sous-processus BPMN immédiat
+      applicableCase,
       parentProcess: excelText(act.rootParentName || roots[0].name || act.parentProcessName),
       comment: excelText(act.comment),
       act
     };
-    for (let i = 0; i < hierCount; i++) block[levelKey(i)] = levelCols[i] || '';
+    for (let i = 0; i < hierCount; i++) {
+      block[levelKey(i)] = levelCols[i] || '';
+      block[levelKey(i) + 'Mode'] = levelModes[i] || modeKeyFromText(levelCols[i]) || '';
+    }
     return block;
   });
 
@@ -11276,46 +12136,62 @@ window.exportPmgExcel = function(options) {
     }
   });
 
-  const uniqueGroups = Array.from(new Set(actBlocks.map(r => r.userGroup).filter(Boolean)));
-  const uniqueEntities = Array.from(new Set(actBlocks.map(r => r.entity).filter(Boolean)));
+  const uniqueGroups = Array.from(new Set(actBlocks.map(r => r.userGroup).filter(Boolean))).sort((a, b) => String(a).localeCompare(String(b), 'fr'));
+  const uniqueEntities = Array.from(new Set(actBlocks.map(r => r.entity).filter(Boolean))).sort((a, b) => String(a).localeCompare(String(b), 'fr'));
 
   // Structure simple (pas de table imbriquée / <p> / <div>) — Excel conserve 1 seule ligne
   const brSame = '<br style="mso-data-placement:same-cell;">';
   const chipLine = (text) => `<font color="#000000" style="font-size:8pt; font-weight:700;"><b>${escHtml(text)}</b></font>`;
-  // Groupes / entités en ligne (utilise la largeur G–J) plutôt qu'une liste verticale
-  const packChipsHtml = (items, perLine = 3) => {
-    if (!items.length) return '<font color="#000000"><b>—</b></font>';
+  // Empile selon la largeur dispo (G–I fusionnées ≈ 90–100 car.) pour éviter le tassement vertical
+  const packChipsByWidth = (items, maxChars = 90) => {
+    if (!items.length) return [];
     const lines = [];
-    for (let i = 0; i < items.length; i += perLine) {
-      lines.push(items.slice(i, i + perLine).map(chipLine).join(' &nbsp;•&nbsp; '));
-    }
-    return lines.join(brSame);
+    let current = [];
+    let len = 0;
+    const sep = 3; // " • "
+    items.forEach((item) => {
+      const s = String(item || '').trim();
+      if (!s) return;
+      const add = (current.length ? sep : 0) + s.length;
+      if (current.length && len + add > maxChars) {
+        lines.push(current.slice());
+        current = [s];
+        len = s.length;
+      } else {
+        current.push(s);
+        len += add;
+      }
+    });
+    if (current.length) lines.push(current);
+    return lines;
   };
-  const packChipsText = (items, perLine = 3) => {
-    if (!items.length) return '—';
-    const lines = [];
-    for (let i = 0; i < items.length; i += perLine) {
-      lines.push(items.slice(i, i + perLine).join('  •  '));
-    }
-    return lines.join('\n');
+  const packChipsHtml = (items, maxChars = 90) => {
+    const lines = packChipsByWidth(items, maxChars);
+    if (!lines.length) return '<font color="#000000"><b>—</b></font>';
+    return lines.map((line) => line.map(chipLine).join(' &nbsp;•&nbsp; ')).join(brSame);
   };
-  const slicerGroupHtml = packChipsHtml(uniqueGroups, 3);
-  const slicerEntHtml = packChipsHtml(uniqueEntities, 4);
-  const yellowLineCount = Math.max(2, Math.ceil(uniqueGroups.length / 3), Math.ceil(uniqueEntities.length / 4)) + 1;
-  const yellowRowHeightPt = Math.max(48, Math.min(120, yellowLineCount * 14 + 24));
-
-  const yCell = `background-color:#FFC000; color:#000000; border:1px solid #000000; vertical-align:middle; padding:10px 8px; height:${yellowRowHeightPt}pt; mso-height-source:userset;`;
+  const packChipsText = (items, maxChars = 90) => {
+    const lines = packChipsByWidth(items, maxChars);
+    if (!lines.length) return '—';
+    return lines.map((line) => line.join('  •  ')).join('\n');
+  };
+  const groupChipLines = packChipsByWidth(uniqueGroups, 96);
+  const entChipLines = packChipsByWidth(uniqueEntities, 48);
+  const slicerGroupHtml = packChipsHtml(uniqueGroups, 96);
+  const slicerEntHtml = packChipsHtml(uniqueEntities, 48);
+  const yellowLineCount = Math.max(2, groupChipLines.length, entChipLines.length) + 1;
+  // Hauteur adaptée au contenu (ne plus couper les dernières lignes)
+  const yellowRowHeightPt = Math.max(56, Math.min(180, yellowLineCount * 16 + 28));
 
   const thBase = 'background-color:#002060; color:#FFFFFF; font-weight:bold; text-align:center; border:1px solid #001233; padding:8px 6px; vertical-align:middle;';
   const thTitle = (label) => `<font color="#FFFFFF"><span style="color:#FFFFFF;"><b>${escHtml(label)}</b></span></font>`;
   const thSub = (label, color) => `<font color="${color}"><span style="color:${color}; font-size:7.5pt;">${escHtml(label)}</span></font>`;
 
   const metaHeaders = [
-    { w: 110, title: 'Entité', sub: '' },
-    { w: 170, title: 'Groupe Utilisateur', sub: 'Candidate Group' },
-    { w: 220, title: 'Input (Quoi)', sub: compactIo ? 'Variables regroupées' : '1 variable / ligne' },
+    { w: 100, title: 'Entité', sub: '' },
+    { w: 220, title: 'Groupe Utilisateur', sub: 'Candidate Group' },
+    { w: 240, title: 'Input (Quoi)', sub: compactIo ? 'Variables regroupées' : '1 variable / ligne' },
     { w: 220, title: 'Output (Quoi)', sub: compactIo ? 'Variables regroupées' : '1 variable / ligne' },
-    { w: 130, title: 'Mode de Réalisation', sub: 'Auto / Manuelle / SP0' },
     { w: 170, title: 'Applicable dans quel cas ?', sub: 'Condition / Règle BPMN' },
     { w: 150, title: 'Processus Parent', sub: 'Origine BPMN' },
     { w: 230, title: 'Commentaires / Doc', sub: 'Spécifications' }
@@ -11343,8 +12219,8 @@ window.exportPmgExcel = function(options) {
   const headerRows = 1;
   const lastDataRow = bannerRows + headerRows + totalExcelDataRows;
   const filterStartRow = 2; // en-têtes bleus
-  const yellowScrollHeightPt = Math.max(48, Math.min(90, yellowLineCount * 10 + 22));
-  const yCellScroll = `background-color:#FFC000; color:#000000; border:1px solid #000000; vertical-align:middle; padding:8px; height:${yellowScrollHeightPt}pt; mso-height-source:userset;`;
+  const yellowScrollHeightPt = Math.max(56, Math.min(180, yellowLineCount * 16 + 28));
+  const yCellScroll = `background-color:#FFC000; color:#000000; border:1px solid #000000; vertical-align:middle; padding:8px 10px; height:${yellowScrollHeightPt}pt; mso-height-source:userset;`;
 
   let html = `
   <html xmlns:o="urn:schemas-microsoft-com:office:office"
@@ -11382,7 +12258,7 @@ window.exportPmgExcel = function(options) {
         <td colspan="${hierCount}" bgcolor="#FFC000" align="center" valign="middle" style="${yCellScroll} text-align:center; font-size:13pt; font-weight:900;">
           <font color="#000000" style="font-size:13pt;"><b>${escHtml(sanitizeFormula(rootTitles))}</b></font>
         </td>
-        <td colspan="4" bgcolor="#FFC000" align="left" valign="middle" style="${yCellScroll} text-align:left;">
+        <td colspan="3" bgcolor="#FFC000" align="left" valign="middle" style="${yCellScroll} text-align:left;">
           <font color="#000000" style="font-size:10pt;"><b>Groupe Utilisateur</b></font>${brSame}${slicerGroupHtml}
         </td>
         <td colspan="1" bgcolor="#FFC000" align="center" valign="middle" style="${yCellScroll} text-align:center;">
@@ -11392,7 +12268,7 @@ window.exportPmgExcel = function(options) {
           <font color="#000000" style="font-size:10pt;"><b>PILOTAGE / AVANCEMENT</b></font>${brSame}<font color="#000000" style="font-size:8.5pt; font-weight:700;">${escHtml(sanitizeFormula(owner))} &bull; ${escHtml(sanitizeFormula(exporter))}</font>
         </td>
         <td colspan="1" bgcolor="#FFC000" align="center" valign="middle" style="${yCellScroll} text-align:center;">
-          <font color="#000000" style="font-size:10pt;"><b>CODE / BADGES</b></font>${brSame}<font color="#000000" style="font-size:8.5pt; font-weight:900;">${escHtml(sanitizeFormula(badges))}</font>
+          <font color="#000000" style="font-size:10pt;"><b>Version plateforme Camunda</b></font>${brSame}<font color="#000000" style="font-size:8.5pt; font-weight:900;">${escHtml(sanitizeFormula(platformVersion || '—'))}</font>
         </td>
       </tr>
       <tr style="height:36pt;">
@@ -11401,12 +12277,37 @@ window.exportPmgExcel = function(options) {
       </tr>
   `;
 
-  const ioCellHtml = (vars) => {
+  // I/O compacts : 3 variables / ligne (évite des hauteurs extrêmes qui « cassent » la grille)
+  const packIoHtml = (vars) => {
     if (!vars || !vars.length) return '';
-    if (compactIo) {
-      return vars.map(v => escHtml(sanitizeFormula(v))).join(brSame);
+    const lines = [];
+    for (let i = 0; i < vars.length; i += 3) {
+      lines.push(vars.slice(i, i + 3).map(v => escHtml(sanitizeFormula(v))).join(', '));
     }
-    return escHtml(sanitizeFormula(vars[0] || ''));
+    return lines.join(brSame);
+  };
+
+  const isBlank = (v) => !String(v == null ? '' : v).trim();
+  // Affiche « Nom (type) » avec le type coloré selon le mode
+  const hierLabelHtml = (val) => {
+    if (isBlank(val)) return '';
+    const raw = String(val);
+    const m = raw.match(/^(.*)\s*\(([^)]+)\)\s*$/);
+    if (!m) return escHtml(sanitizeFormula(raw));
+    const st = modeStyleOf(m[2]);
+    return `${escHtml(sanitizeFormula(m[1].trim()))} <font color="${st.color}"><b>(${escHtml(sanitizeFormula(m[2]))})</b></font>`;
+  };
+  // Cases vides = blanc ; rowspan sur hiérarchie N0..N(n-1) pour englober les enfants
+  const tdCell = (val, rowspan, baseStyle, opts = {}) => {
+    const empty = isBlank(val);
+    const mode = opts.mode || modeKeyFromText(val);
+    const st = (!empty && mode) ? modeStyleOf(mode) : { color: '', bg: '' };
+    const bg = (!empty && (st.bg || opts.bg)) ? `background-color:${st.bg || opts.bg};` : '';
+    // Si hierLabel : seul le suffixe (type) est coloré ; sinon toute la cellule
+    const color = (!empty && st.color && !opts.hierLabel) ? `color:${st.color};` : '';
+    const content = empty ? '' : (opts.hierLabel ? hierLabelHtml(val) : escHtml(sanitizeFormula(val)));
+    const rs = rowspan > 1 ? ` rowspan="${rowspan}"` : '';
+    return `<td${rs} style="${bg}${color}${baseStyle}">${content}</td>`;
   };
 
   for (let i = 0; i < numActs; i++) {
@@ -11418,49 +12319,45 @@ window.exportPmgExcel = function(options) {
       html += '<tr>';
       const inVal = compactIo ? '' : (act.inList[r] || '');
       const outVal = compactIo ? '' : (act.outList[r] || '');
-      const inHtml = compactIo ? ioCellHtml(act.inList) : escHtml(sanitizeFormula(inVal));
-      const outHtml = compactIo ? ioCellHtml(act.outList) : escHtml(sanitizeFormula(outVal));
+      const inHtml = compactIo ? packIoHtml(act.inList) : escHtml(sanitizeFormula(inVal));
+      const outHtml = compactIo ? packIoHtml(act.outList) : escHtml(sanitizeFormula(outVal));
 
-      // N0 : répéter le nom du processus parent sur chaque ligne + colonne figée → toujours visible au scroll
+      // Briques : répétée chaque ligne (bandeau couleur)
       const n0Val = act.colN0 || act.parentProcess || '';
-      const n0Bg = n0Val ? (n0ColorMap.get(n0Val) || '#FFC000') : '#F8FAFC';
+      const n0Bg = n0Val ? (n0ColorMap.get(n0Val) || '#FFC000') : '#FFFFFF';
       html += `<td style="background-color:${n0Bg}; color:#000000; font-weight:900; font-size:10pt; text-align:center; vertical-align:middle; border:1px solid #000000; padding:8px 6px;">${escHtml(sanitizeFormula(n0Val))}</td>`;
 
       if (r === 0) {
-        // Colonnes hiérarchie N1..N(hierCount-2) avec merge (N0 déjà écrit ci-dessus)
+        // N0 Parent … avant-dernier : rowspan selon enfants partageant le même parent
         for (let c = 1; c < hierCount - 1; c++) {
           const key = levelKey(c);
-          if (!span['show_' + key]) continue;
+          if (span['show_' + key] === false) continue;
           const val = act[key] || '';
+          const mode = act[key + 'Mode'] || modeKeyFromText(val);
+          const rs = span['span_' + key] || count;
           if (c === 1) {
-            html += `<td rowspan="${span['span_' + key]}" style="font-weight:bold; font-size:9pt; vertical-align:middle; padding:8px 6px; background:#FAFAFA; border:1px solid #000000;">${escHtml(sanitizeFormula(val))}</td>`;
+            html += tdCell(val, rs, 'font-weight:bold; font-size:9pt; vertical-align:middle; padding:8px 6px; border:1px solid #000000;', { mode, hierLabel: true });
           } else {
-            html += `<td rowspan="${span['span_' + key]}" style="vertical-align:middle; padding:7px 6px; font-size:9pt; border:1px solid #000000;">${escHtml(sanitizeFormula(val))}</td>`;
+            html += tdCell(val, rs, 'vertical-align:middle; padding:7px 6px; font-size:9pt; border:1px solid #000000;', { mode, hierLabel: true });
           }
         }
-        // Dernière colonne hiérarchie (finale) — uniquement si > N0
         if (hierCount > 1) {
           const lastKey = levelKey(hierCount - 1);
           const lastVal = act[lastKey] || '';
-          html += `<td rowspan="${count}" style="font-weight:600; font-size:9pt; padding:7px 8px; vertical-align:middle; border:1px solid #000000;">${escHtml(sanitizeFormula(lastVal))}</td>`;
+          const lastMode = act[lastKey + 'Mode'] || modeKeyFromText(lastVal);
+          html += tdCell(lastVal, count, 'font-weight:600; font-size:9pt; padding:7px 8px; vertical-align:middle; border:1px solid #000000;', { mode: lastMode, hierLabel: true });
         }
 
-        html += `<td rowspan="${count}" style="text-align:center; font-weight:700; color:#0F172A; background:#F8FAFC; vertical-align:middle; border:1px solid #000000;">${escHtml(sanitizeFormula(act.entity))}</td>`;
-        html += `<td rowspan="${count}" style="text-align:left; font-family:'Cascadia Code', Consolas, Calibri, monospace; font-size:8.5pt; color:#0F172A; vertical-align:middle; border:1px solid #000000; padding-left:8px;">${escHtml(sanitizeFormula(act.userGroup))}</td>`;
+        html += tdCell(act.entity, count, 'text-align:center; font-weight:700; color:#0F172A; vertical-align:middle; border:1px solid #000000;', { bg: '#F8FAFC' });
+        html += tdCell(act.userGroup, count, "text-align:left; font-family:'Cascadia Code', Consolas, Calibri, monospace; font-size:8.5pt; color:#0F172A; vertical-align:middle; border:1px solid #000000; padding-left:8px;");
         html += `<td style="color:#1E3A8A; font-family:'Cascadia Code', Consolas, Calibri, sans-serif; font-size:8.5pt; padding:5px 8px; font-weight:600; border:1px solid #000000; vertical-align:top;">${inHtml}</td>`;
         html += `<td style="color:#1E3A8A; font-family:'Cascadia Code', Consolas, Calibri, sans-serif; font-size:8.5pt; padding:5px 8px; font-weight:600; border:1px solid #000000; vertical-align:top;">${outHtml}</td>`;
-
-        let modeBg = '#FFFFFF', modeColor = '#1E293B';
-        if ((act.mode || '').includes('Call')) { modeBg = '#FAF5FF'; modeColor = '#6D28D9'; }
-        else if ((act.mode || '').toLowerCase().includes('auto')) { modeBg = '#ECFDF5'; modeColor = '#047857'; }
-        else if ((act.mode || '').includes('Manuelle')) { modeBg = '#EFF6FF'; modeColor = '#1E40AF'; }
-        html += `<td rowspan="${count}" style="text-align:center; font-weight:700; font-size:8.5pt; background:${modeBg}; color:${modeColor}; vertical-align:middle; border:1px solid #000000;">${escHtml(sanitizeFormula(act.mode))}</td>`;
-        html += `<td rowspan="${count}" style="font-size:8.5pt; vertical-align:middle; border:1px solid #000000;">${escHtml(sanitizeFormula(act.applicableCase))}</td>`;
-        html += `<td rowspan="${count}" style="text-align:center; font-weight:700; color:#002060; font-size:8.5pt; background:#F1F5F9; vertical-align:middle; border:1px solid #000000;">${escHtml(sanitizeFormula(act.parentProcess))}</td>`;
-        html += `<td rowspan="${count}" style="color:#475569; font-size:8.5pt; vertical-align:middle; border:1px solid #000000;">${escHtml(sanitizeFormula(act.comment))}</td>`;
+        html += tdCell(act.applicableCase, count, 'font-size:8.5pt; vertical-align:middle; border:1px solid #000000;');
+        html += tdCell(act.parentProcess, count, 'text-align:center; font-weight:700; color:#002060; font-size:8.5pt; vertical-align:middle; border:1px solid #000000;', { bg: '#F1F5F9' });
+        html += tdCell(act.comment, count, 'color:#475569; font-size:8.5pt; vertical-align:middle; border:1px solid #000000;');
       } else {
-        html += `<td style="color:#1E3A8A; font-family:'Cascadia Code', Consolas, Calibri, sans-serif; font-size:8.5pt; padding:5px 8px; font-weight:600; border:1px solid #000000;">${escHtml(sanitizeFormula(inVal))}</td>`;
-        html += `<td style="color:#1E3A8A; font-family:'Cascadia Code', Consolas, Calibri, sans-serif; font-size:8.5pt; padding:5px 8px; font-weight:600; border:1px solid #000000;">${escHtml(sanitizeFormula(outVal))}</td>`;
+        html += `<td style="color:#1E3A8A; font-family:'Cascadia Code', Consolas, Calibri, sans-serif; font-size:8.5pt; padding:5px 8px; font-weight:600; border:1px solid #000000; vertical-align:top;">${escHtml(sanitizeFormula(inVal))}</td>`;
+        html += `<td style="color:#1E3A8A; font-family:'Cascadia Code', Consolas, Calibri, sans-serif; font-size:8.5pt; padding:5px 8px; font-weight:600; border:1px solid #000000; vertical-align:top;">${escHtml(sanitizeFormula(outVal))}</td>`;
       }
       html += '</tr>';
     }
@@ -11520,39 +12417,55 @@ window.exportPmgExcel = function(options) {
    */
   if (typeof XLSX !== 'undefined' && XLSX.utils && XLSX.write) {
     try {
-      const joinLines = (arr) => (arr && arr.length ? arr.join('\n') : '');
-      // Bandeau jaune d'origine (sections + merges) — sans FreezePanes (évite duplication scroll)
+      // I/O : 3 variables / ligne pour limiter la hauteur des lignes
+      const joinLines = (arr) => {
+        if (!arr || !arr.length) return '';
+        const lines = [];
+        for (let i = 0; i < arr.length; i += 3) {
+          lines.push(arr.slice(i, i + 3).join(', '));
+        }
+        return lines.join('\n');
+      };
       const yellowRow = new Array(totalCols).fill('');
-      yellowRow[0] = String(rootTitles || 'Matrice PMG');
-      // G–J fusionnées : groupes en lignes compactes (3 / ligne) pour remplir la largeur
-      yellowRow[hierCount] = 'Groupe Utilisateur\n' + packChipsText(uniqueGroups, 3);
-      yellowRow[hierCount + 4] = 'Entités\n' + packChipsText(uniqueEntities, 4);
-      yellowRow[hierCount + 5] = 'PILOTAGE / AVANCEMENT\n' + `${owner} • ${exporter}`;
-      yellowRow[hierCount + 7] = 'CODE / BADGES\n' + String(badges || '');
+      yellowRow[0] = String(rootTitles || 'Matrice PMG') + '\n(Légende couleurs → onglet « Légende »)';
+      yellowRow[hierCount] = 'Groupe Utilisateur\n' + packChipsText(uniqueGroups, 96);
+      yellowRow[hierCount + 3] = 'Entités\n' + packChipsText(uniqueEntities, 48);
+      yellowRow[hierCount + 4] = 'PILOTAGE / AVANCEMENT\n' + `${owner} • ${exporter}`;
+      yellowRow[hierCount + 6] = 'Version plateforme Camunda\n' + String(platformVersion || '—');
 
       const aoa = [yellowRow, headerLabels.slice()];
-
+      const actStartRow = [];
+      let nextExcelRow = 2;
       for (let i = 0; i < numActs; i++) {
+        actStartRow.push(nextExcelRow);
         const act = actBlocks[i];
+        const span = spans[i];
         const count = act.rowCount;
         for (let r = 0; r < count; r++) {
           const row = new Array(totalCols).fill('');
-          for (let c = 0; c < hierCount; c++) row[c] = act[levelKey(c)] || '';
-          row[hierCount] = act.entity || '';
-          row[hierCount + 1] = act.userGroup || '';
-          if (compactIo) {
-            row[hierCount + 2] = joinLines(act.inList);
-            row[hierCount + 3] = joinLines(act.outList);
-          } else {
+          // Briques toujours renseignée
+          row[0] = act.colN0 || '';
+          // Hiérarchie : valeur sur 1ère ligne du merge uniquement (évite texte dupliqué sous le merge)
+          if (r === 0) {
+            for (let c = 1; c < hierCount; c++) {
+              const key = levelKey(c);
+              if (c < hierCount - 1 && span['show_' + key] === false) continue;
+              row[c] = act[key] || '';
+            }
+            row[hierCount] = act.entity || '';
+            row[hierCount + 1] = act.userGroup || '';
+            row[hierCount + 2] = compactIo ? joinLines(act.inList) : (act.inList[r] || '');
+            row[hierCount + 3] = compactIo ? joinLines(act.outList) : (act.outList[r] || '');
+            row[hierCount + 4] = act.applicableCase || '';
+            row[hierCount + 5] = act.parentProcess || '';
+            row[hierCount + 6] = act.comment || '';
+          } else if (!compactIo) {
             row[hierCount + 2] = act.inList[r] || '';
             row[hierCount + 3] = act.outList[r] || '';
           }
-          row[hierCount + 4] = act.mode || '';
-          row[hierCount + 5] = act.applicableCase || '';
-          row[hierCount + 6] = act.parentProcess || '';
-          row[hierCount + 7] = act.comment || '';
           aoa.push(row);
         }
+        nextExcelRow += count;
       }
 
       const lastDataRowX = aoa.length;
@@ -11560,32 +12473,103 @@ window.exportPmgExcel = function(options) {
       const tableRef = `A2:${lastColLetter}${lastDataRowX}`;
 
       const n0ColorsByDataRow = [];
+      const hierModesByDataRow = [];
       for (let i = 0; i < numActs; i++) {
         const act = actBlocks[i];
         const hex = (n0ColorMap.get(act.colN0 || '') || '#FFC000').replace(/^#/, '').toUpperCase();
-        for (let r = 0; r < act.rowCount; r++) n0ColorsByDataRow.push(hex);
+        const modesRow = [];
+        for (let c = 0; c < hierCount; c++) {
+          modesRow.push(c === 0 ? '' : (act[levelKey(c) + 'Mode'] || modeKeyFromText(act[levelKey(c)]) || ''));
+        }
+        for (let r = 0; r < act.rowCount; r++) {
+          n0ColorsByDataRow.push(hex);
+          hierModesByDataRow.push(modesRow.slice());
+        }
       }
 
       const ws = XLSX.utils.aoa_to_sheet(window.sanitizeAoA ? window.sanitizeAoA(aoa) : aoa);
+      for (let R = 2; R < aoa.length; R++) {
+        for (let C = 0; C < totalCols; C++) {
+          if (aoa[R][C] !== '') continue;
+          const addr = XLSX.utils.encode_cell({ r: R, c: C });
+          if (!ws[addr]) ws[addr] = { t: 's', v: '' };
+        }
+      }
+      // meta: Entité, Groupe, Input, Output, Applicable, Parent, Comment
       ws['!cols'] = Array.from({ length: totalCols }, (_, i) => {
         if (i === 0) return { wch: 22 };
         if (i < hierCount) return { wch: 28 };
-        // Bloc G–J (merge groupes) + Input/Output : largeur utile pour le texte
-        if (i >= hierCount && i <= hierCount + 3) return { wch: 22 };
-        return { wch: 18 };
+        if (i === hierCount) return { wch: 14 };       // Entité
+        if (i === hierCount + 1) return { wch: 36 };   // Groupe Utilisateur
+        if (i === hierCount + 2) return { wch: 36 };   // Input (+ largeur bandeau groupes)
+        if (i === hierCount + 3) return { wch: 28 };   // Output / case Entités bandeau
+        if (i === hierCount + 4) return { wch: 28 };   // Applicable
+        if (i === hierCount + 5) return { wch: 22 };   // Processus Parent
+        return { wch: 24 };                             // Commentaires
       });
-      ws['!rows'] = [{ hpt: Math.max(40, yellowScrollHeightPt) }, { hpt: 32 }];
-      ws['!merges'] = [
+      ws['!rows'] = [{ hpt: Math.max(56, yellowScrollHeightPt) }, { hpt: 32 }];
+
+      const yellowMerges = [
         { s: { r: 0, c: 0 }, e: { r: 0, c: Math.max(0, hierCount - 1) } },
-        { s: { r: 0, c: hierCount }, e: { r: 0, c: hierCount + 3 } },
-        { s: { r: 0, c: hierCount + 4 }, e: { r: 0, c: hierCount + 4 } },
-        { s: { r: 0, c: hierCount + 5 }, e: { r: 0, c: hierCount + 6 } },
-        { s: { r: 0, c: hierCount + 7 }, e: { r: 0, c: hierCount + 7 } }
-      ].filter((m) => m.e.c > m.s.c || m.e.r > m.s.r);
+        { s: { r: 0, c: hierCount }, e: { r: 0, c: hierCount + 2 } },
+        { s: { r: 0, c: hierCount + 3 }, e: { r: 0, c: hierCount + 3 } },
+        { s: { r: 0, c: hierCount + 4 }, e: { r: 0, c: hierCount + 5 } },
+        { s: { r: 0, c: hierCount + 6 }, e: { r: 0, c: hierCount + 6 } }
+      ];
+      // Merges données : N0 Parent / N1… englobent leurs enfants (pas la col Briques)
+      const dataMerges = [];
+      for (let i = 0; i < numActs; i++) {
+        const startR = actStartRow[i];
+        const count = actBlocks[i].rowCount;
+        const span = spans[i];
+        for (let c = 1; c < hierCount - 1; c++) {
+          const key = levelKey(c);
+          if (span['show_' + key] === false) continue;
+          const spanRows = span['span_' + key] || count;
+          if (spanRows > 1) {
+            dataMerges.push({ s: { r: startR, c }, e: { r: startR + spanRows - 1, c } });
+          }
+        }
+        if (count > 1 && hierCount > 1) {
+          dataMerges.push({ s: { r: startR, c: hierCount - 1 }, e: { r: startR + count - 1, c: hierCount - 1 } });
+          [0, 1, 4, 5, 6].forEach((off) => {
+            dataMerges.push({
+              s: { r: startR, c: hierCount + off },
+              e: { r: startR + count - 1, c: hierCount + off }
+            });
+          });
+        }
+      }
+      ws['!merges'] = yellowMerges.concat(dataMerges).filter((m) => m.e.c > m.s.c || m.e.r > m.s.r);
       delete ws['!views'];
+
+      // Feuille Légende : Excel n'affiche pas de libellé dans « Filtrer par couleur »
+      const LEGEND_TYPES = [
+        { key: 'call activity', label: 'Call Activity', desc: 'Sous-processus métier (Call Activity)' },
+        { key: 'user task', label: 'User Task', desc: 'Tâche manuelle / utilisateur' },
+        { key: 'automatique', label: 'Automatique', desc: 'Service Task / Script / automatique' },
+        { key: 'sp0', label: 'SP0', desc: 'Activité SP0' },
+        { key: 'catch event', label: 'Catch Event', desc: 'Événement catch (réception message)' },
+        { key: 'throw event', label: 'Throw Event', desc: 'Événement throw (envoi message)' }
+      ];
+      const legendAoa = [
+        ['Légende — Filtrer par couleur', '', ''],
+        ['Pastille (fond + police)', 'Type d\'activité', 'Description'],
+        ...LEGEND_TYPES.map((t) => [t.label, t.label, t.desc]),
+        [],
+        ['Astuce', 'Excel n\'affiche que des pastilles dans « Filtrer par couleur ».', 'Utilisez cette légende pour associer chaque couleur au type d\'activité.']
+      ];
+      const wsLegend = XLSX.utils.aoa_to_sheet(window.sanitizeAoA ? window.sanitizeAoA(legendAoa) : legendAoa);
+      wsLegend['!cols'] = [{ wch: 26 }, { wch: 18 }, { wch: 52 }];
+      wsLegend['!rows'] = [{ hpt: 28 }, { hpt: 22 }];
+      wsLegend['!merges'] = [
+        { s: { r: 0, c: 0 }, e: { r: 0, c: 2 } },
+        { s: { r: legendAoa.length - 1, c: 1 }, e: { r: legendAoa.length - 1, c: 2 } }
+      ];
 
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'PMG Matrice');
+      XLSX.utils.book_append_sheet(wb, wsLegend, 'Légende');
       const xlsxOut = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
 
       const finishDownload = (buf) => {
@@ -11602,6 +12586,7 @@ window.exportPmgExcel = function(options) {
           totalCols,
           lastDataRow: lastDataRowX,
           n0ColorsByDataRow,
+          hierModesByDataRow,
           hierCount,
           // Aucun FreezePanes : Excel duplique L1/L2 (et col A) avec ce layout
           freezeHeaderRows: 0,
@@ -11634,6 +12619,7 @@ window.pmgInjectExcelTableStickyHeader = async function(xlsxArrayBuffer, opts) {
   const tableRef = options.tableRef || 'A2:Z100';
   const columnNames = Array.isArray(options.columnNames) ? options.columnNames.slice() : null;
   const n0ColorsByDataRow = Array.isArray(options.n0ColorsByDataRow) ? options.n0ColorsByDataRow : [];
+  const hierModesByDataRow = Array.isArray(options.hierModesByDataRow) ? options.hierModesByDataRow : [];
   const useExcelTable = options.useExcelTable === true; // désactivé par défaut
   if (typeof JSZip === 'undefined') throw new Error('JSZip indisponible');
 
@@ -11666,7 +12652,31 @@ window.pmgInjectExcelTableStickyHeader = async function(xlsxArrayBuffer, opts) {
     n0Index.set('FFC000', 0);
   }
 
-  let fillsXml = `<fills count="${4 + uniqueN0.length}">`
+  // Types d'activité : call / user / auto / sp0
+  const MODE_TYPES = [
+    { key: 'call activity', font: 'FF6D28D9', fill: 'FFF5F3FF' },
+    { key: 'user task', font: 'FFDC2626', fill: 'FFFEF2F2' },
+    { key: 'automatique', font: 'FF047857', fill: 'FFECFDF5' },
+    { key: 'sp0', font: 'FFC2410C', fill: 'FFFFF7ED' },
+    { key: 'catch event', font: 'FF0284C7', fill: 'FFF0F9FF' },
+    { key: 'throw event', font: 'FF0369A1', fill: 'FFE0F2FE' }
+  ];
+  const modeTypeIndex = (mode) => {
+    const k = String(mode || '').toLowerCase();
+    if (!k) return -1;
+    if (k.includes('call')) return 0;
+    if (k.includes('user') || k.includes('manuell')) return 1;
+    if (k.includes('auto') || k.includes('service') || k.includes('script')) return 2;
+    if (k.includes('sp0')) return 3;
+    if (k.includes('catch')) return 4;
+    if (k.includes('throw') || k.includes('event')) return 5;
+    return -1;
+  };
+
+  // fills: 0 none, 1 gray125, 2 yellow, 3 blue, 4.. n0, then mode fills
+  const n0FillStart = 4;
+  const modeFillStart = n0FillStart + uniqueN0.length;
+  let fillsXml = `<fills count="${4 + uniqueN0.length + MODE_TYPES.length}">`
     + `<fill><patternFill patternType="none"/></fill>`
     + `<fill><patternFill patternType="gray125"/></fill>`
     + `<fill><patternFill patternType="solid"><fgColor rgb="FFFFC000"/><bgColor indexed="64"/></patternFill></fill>`
@@ -11674,13 +12684,21 @@ window.pmgInjectExcelTableStickyHeader = async function(xlsxArrayBuffer, opts) {
   uniqueN0.forEach((h) => {
     fillsXml += `<fill><patternFill patternType="solid"><fgColor rgb="FF${h}"/><bgColor indexed="64"/></patternFill></fill>`;
   });
+  MODE_TYPES.forEach((m) => {
+    fillsXml += `<fill><patternFill patternType="solid"><fgColor rgb="${m.fill}"/><bgColor indexed="64"/></patternFill></fill>`;
+  });
   fillsXml += `</fills>`;
 
-  const fontsXml = `<fonts count="3">`
+  // fonts: 0 default, 1 black bold, 2 white bold, 3.. mode colored bold
+  const modeFontStart = 3;
+  let fontsXml = `<fonts count="${3 + MODE_TYPES.length}">`
     + `<font><sz val="11"/><color theme="1"/><name val="Calibri"/><family val="2"/></font>`
     + `<font><b/><sz val="11"/><color rgb="FF000000"/><name val="Calibri"/><family val="2"/></font>`
-    + `<font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font>`
-    + `</fonts>`;
+    + `<font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font>`;
+  MODE_TYPES.forEach((m) => {
+    fontsXml += `<font><b/><sz val="10"/><color rgb="${m.font}"/><name val="Calibri"/><family val="2"/></font>`;
+  });
+  fontsXml += `</fonts>`;
 
   const bordersXmlFixed = `<borders count="2">`
     + `<border><left/><right/><top/><bottom/><diagonal/></border>`
@@ -11693,16 +12711,21 @@ window.pmgInjectExcelTableStickyHeader = async function(xlsxArrayBuffer, opts) {
     + `</border>`
     + `</borders>`;
 
-  // styles: 0 default, 1 yellow center, 2 blue, 3 data, 4 yellow left (groupes G–J), 5+ n0
+  // styles: 0 default, 1 yellow, 2 blue, 3 data, 4 yellow left, 5.. n0, then mode styles
+  const styleN0Start = 5;
+  const styleModeStart = styleN0Start + uniqueN0.length;
   let cellXfs = `<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>`
     + `<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>`
     + `<xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>`
     + `<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>`
     + `<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>`;
   uniqueN0.forEach((_, idx) => {
-    cellXfs += `<xf numFmtId="0" fontId="1" fillId="${4 + idx}" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>`;
+    cellXfs += `<xf numFmtId="0" fontId="1" fillId="${n0FillStart + idx}" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>`;
   });
-  const xfCount = 5 + uniqueN0.length;
+  MODE_TYPES.forEach((_, idx) => {
+    cellXfs += `<xf numFmtId="0" fontId="${modeFontStart + idx}" fillId="${modeFillStart + idx}" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>`;
+  });
+  const xfCount = styleModeStart + MODE_TYPES.length;
 
   zip.file('xl/styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -11720,7 +12743,11 @@ window.pmgInjectExcelTableStickyHeader = async function(xlsxArrayBuffer, opts) {
   const styleYellowLeft = 4;
   const styleN0For = (hex) => {
     const h = String(hex || 'FFC000').replace(/^#/, '').toUpperCase();
-    return 5 + (n0Index.has(h) ? n0Index.get(h) : 0);
+    return styleN0Start + (n0Index.has(h) ? n0Index.get(h) : 0);
+  };
+  const styleModeFor = (mode) => {
+    const idx = modeTypeIndex(mode);
+    return idx >= 0 ? styleModeStart + idx : styleData;
   };
   const colLetterToIndex = (letters) => {
     let n = 0;
@@ -11731,6 +12758,7 @@ window.pmgInjectExcelTableStickyHeader = async function(xlsxArrayBuffer, opts) {
   const hierCountOpt = parseInt(options.hierCount, 10);
   const groupCol = Number.isFinite(hierCountOpt) ? hierCountOpt : -1;
 
+  // Pass 1: styles de base + couleurs par type d'activité (cols hiérarchie)
   sheetXml = sheetXml.replace(/<c\b([^>]*)>/g, (full, attrs) => {
     const rm = attrs.match(/\br="([A-Z]+)(\d+)"/i);
     if (!rm) return full;
@@ -11739,7 +12767,15 @@ window.pmgInjectExcelTableStickyHeader = async function(xlsxArrayBuffer, opts) {
     let styleId = styleData;
     if (row === 1) styleId = (col === groupCol) ? styleYellowLeft : styleYellow;
     else if (row === 2) styleId = styleBlue;
-    else if (col === 0 && row >= 3) styleId = styleN0For(n0ColorsByDataRow[row - 3] || 'FFC000');
+    else if (row >= 3) {
+      if (col === 0) {
+        styleId = styleN0For(n0ColorsByDataRow[row - 3] || 'FFC000');
+      } else if (Number.isFinite(hierCountOpt) && col >= 1 && col < hierCountOpt) {
+        const modes = hierModesByDataRow[row - 3] || [];
+        const mode = modes[col] || '';
+        styleId = mode ? styleModeFor(mode) : styleData;
+      }
+    }
     const next = attrs.replace(/\s*s="[^"]*"/i, '') + ` s="${styleId}"`;
     return `<c${next}>`;
   });
@@ -11813,6 +12849,41 @@ window.pmgInjectExcelTableStickyHeader = async function(xlsxArrayBuffer, opts) {
   }
 
   zip.file(sheetPath, sheetXml);
+
+  // Styliser la feuille « Légende » (couleur ↔ type d'activité)
+  const legendPath = sheetFiles.sort().find((p) => /sheet2\.xml$/i.test(p))
+    || Object.keys(zip.files).find((p) => /^xl\/worksheets\/sheet2\.xml$/i.test(p));
+  if (legendPath && zip.file(legendPath)) {
+    let legendXml = await zip.file(legendPath).async('string');
+    const legendModeRows = MODE_TYPES.map((m, idx) => ({
+      row: 3 + idx,
+      styleId: styleModeStart + idx
+    }));
+    legendXml = legendXml.replace(/<c\b([^>]*)>/g, (full, attrs) => {
+      const rm = attrs.match(/\br="([A-Z]+)(\d+)"/i);
+      if (!rm) return full;
+      const col = rm[1].toUpperCase();
+      const row = parseInt(rm[2], 10);
+      let styleId = styleData;
+      if (row === 1) styleId = styleYellowLeft;
+      else if (row === 2) styleId = styleBlue;
+      else {
+        const hit = legendModeRows.find((x) => x.row === row);
+        if (hit && (col === 'A' || col === 'B')) styleId = hit.styleId;
+        else if (row === 3 + MODE_TYPES.length + 1) styleId = styleYellowLeft;
+      }
+      const next = attrs.replace(/\s*s="[^"]*"/i, '') + ` s="${styleId}"`;
+      return `<c${next}>`;
+    });
+    if (!/<sheetFormatPr\b/i.test(legendXml)) {
+      legendXml = legendXml.replace(
+        /(<sheetViews\b[\s\S]*?<\/sheetViews>)/i,
+        `$1<sheetFormatPr defaultRowHeight="18"/>`
+      );
+    }
+    zip.file(legendPath, legendXml);
+  }
+
   return zip.generateAsync({ type: 'uint8array' });
 };
 

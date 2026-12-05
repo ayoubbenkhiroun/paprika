@@ -20,7 +20,7 @@
     href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=Outfit:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Fira+Code:wght@400;500;600&display=swap"
     rel="stylesheet">
   <link rel="icon" type="image/png" href="img/loading.png">
-  <link rel="stylesheet" href="css/style.css?v=2026_c8_v3.0.0">
+  <link rel="stylesheet" href="css/style.css?v=2026_c8_v3.0.26">
   <script>
     if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
       navigator.serviceWorker.getRegistrations().then(function (regs) {
@@ -2974,7 +2974,7 @@
                           <span class="pmg-camunda-toolbar-title">
                             🗺️ Camunda BPMN
                             <span class="pmg-camunda-readonly-badge">Lecture seule</span>
-                            <span id="pmgCamundaSyncHint" class="pmg-camunda-sync-hint">Cliquez une activité dans l'arbre pour la centrer ici</span>
+                            <span id="pmgCamundaSyncHint" class="pmg-camunda-sync-hint">Cliquez un élément → actions Inputs/Outputs (et Ouvrir si Call Activity)</span>
                           </span>
                           <div class="pmg-camunda-selectors">
                             <div class="pmg-camunda-select-group" id="pmgCamundaProjectGroup">
@@ -2982,11 +2982,24 @@
                               <select id="pmgCamundaProjectSelect" class="pmg-camunda-select pmg-camunda-select--project"
                                 onchange="pmgCamundaOnProjectChange()" title="Sélectionner le projet BPMN"></select>
                             </div>
-                            <div class="pmg-camunda-select-group">
-                              <label class="pmg-camunda-select-label" for="pmgCamundaFileSelect">Fichier BPMN</label>
-                              <select id="pmgCamundaFileSelect" class="pmg-camunda-select pmg-camunda-select--file"
-                                onchange="pmgCamundaOnFileChange()" title="Fichier BPMN du projet sélectionné"></select>
+                            <div class="pmg-camunda-select-group pmg-camunda-file-picker" id="pmgCamundaFilePicker">
+                              <label class="pmg-camunda-select-label" for="pmgCamundaFileTrigger">Fichier BPMN</label>
+                              <button type="button" id="pmgCamundaFileTrigger" class="pmg-camunda-select pmg-camunda-select--file pmg-camunda-file-trigger"
+                                onclick="pmgCamundaToggleFileDropdown(event)"
+                                title="Fichier BPMN du projet — cliquer pour chercher / changer"></button>
+                              <div id="pmgCamundaFileDropdown" class="pmg-camunda-file-dropdown" hidden>
+                                <input type="search" id="pmgCamundaFileSearch" class="pmg-camunda-file-search"
+                                  placeholder="Rechercher un fichier BPMN…"
+                                  oninput="pmgCamundaFilterFileList()"
+                                  autocomplete="off" />
+                                <ul id="pmgCamundaFileList" class="pmg-camunda-file-list" role="listbox"></ul>
+                              </div>
+                              <!-- select caché : source de vérité pour le chargement -->
+                              <select id="pmgCamundaFileSelect" class="pmg-camunda-select pmg-camunda-select--file pmg-camunda-file-select-native"
+                                onchange="pmgCamundaOnFileChange()" aria-hidden="true" tabindex="-1"></select>
                             </div>
+                            <button type="button" id="pmgCamundaNavBackBtn" class="btn-ghost pmg-camunda-nav-back" style="display:none;"
+                              onclick="pmgCamundaNavigateBack()" title="Revenir au processus parent">← Parent</button>
                           </div>
                         </div>
                       </div>
@@ -5616,7 +5629,7 @@
   <script src="js/diff.js?v=2026_c8_v3.0.0"></script>
   <script src="js/autofix.js?v=2026_c8_v3.0.0"></script>
   <script src="js/cmd_palette.js?v=2026_c8_v3.0.0"></script>
-  <script src="js/pmg.js?v=2026_c8_v3.0.16"></script>
+  <script src="js/pmg.js?v=2026_c8_v3.0.28"></script>
   <script src="js/bpmn_lint.js?v=2026_c8_v3.0.0"></script>
   <script src="js/bpmn_lint_landscape.js?v=2026_c8_v3.0.0"></script>
   <script src="js/test_gen.js?v=2026_c8_v3.0.0"></script>

@@ -4467,6 +4467,414 @@ tr:hover td {
   max-width: 340px;
 }
 
+.pmg-camunda-file-picker {
+  position: relative;
+  max-width: min(420px, 100%);
+}
+
+.pmg-camunda-file-trigger {
+  text-align: left;
+  overflow: hidden;
+  white-space: nowrap;
+  max-width: 340px;
+}
+
+.pmg-camunda-file-select-native {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  overflow: hidden !important;
+}
+
+.pmg-camunda-file-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  min-width: 280px;
+  max-width: 420px;
+  z-index: 80;
+  background: var(--bg-card, #fff);
+  border: 1px solid var(--border-color, #e2e8f0);
+  border-radius: 12px;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.16);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pmg-camunda-file-dropdown[hidden] {
+  display: none !important;
+}
+
+.pmg-camunda-file-search {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border-color, #e2e8f0);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+  outline: none;
+  background: var(--bg-secondary, #f8fafc);
+  color: var(--text-primary);
+}
+
+.pmg-camunda-file-search:focus {
+  border-color: var(--brand-primary, #009cd7);
+  box-shadow: 0 0 0 3px rgba(0, 156, 215, 0.14);
+}
+
+.pmg-camunda-file-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.pmg-camunda-file-list li {
+  margin: 0;
+}
+
+.pmg-camunda-file-option {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+  line-height: 1.35;
+}
+
+.pmg-camunda-file-option:hover,
+.pmg-camunda-file-option.is-active {
+  background: rgba(0, 156, 215, 0.12);
+  color: var(--brand-primary, #0369a1);
+}
+
+.pmg-camunda-file-option.is-selected {
+  background: rgba(0, 156, 215, 0.18);
+}
+
+.pmg-camunda-file-empty {
+  padding: 10px;
+  font-size: 12px;
+  color: var(--text-tertiary);
+  text-align: center;
+}
+
+.pmg-camunda-nav-back {
+  padding: 4px 10px !important;
+  font-size: 11px !important;
+  height: 32px !important;
+  border-radius: 999px !important;
+  flex-shrink: 0;
+}
+
+#pmgCamundaViewerCanvas .djs-element.bpmn-call-drillable {
+  cursor: pointer;
+}
+
+/* Barre d'actions au-dessus de l'élément (style Camunda SaaS) */
+.pmg-camunda-call-link-overlay {
+  position: absolute;
+  z-index: 40;
+  transform: translate(-50%, -100%);
+  pointer-events: auto;
+  filter: drop-shadow(0 4px 12px rgba(15, 23, 42, 0.18));
+}
+
+.pmg-camunda-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: center;
+  max-width: min(420px, 92vw);
+}
+
+.pmg-camunda-call-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 280px;
+  border: 1px solid #93c5fd;
+  background: linear-gradient(180deg, #ffffff 0%, #eff6ff 100%);
+  color: #1e40af;
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+}
+
+.pmg-camunda-call-link:hover:not(:disabled) {
+  background: #dbeafe;
+  border-color: #3b82f6;
+  color: #1d4ed8;
+}
+
+.pmg-camunda-action-chip--io {
+  border-color: #a5b4fc;
+  background: linear-gradient(180deg, #ffffff 0%, #eef2ff 100%);
+  color: #4338ca;
+}
+
+.pmg-camunda-action-chip--io:hover:not(:disabled) {
+  background: #e0e7ff;
+  border-color: #6366f1;
+  color: #3730a3;
+}
+
+.pmg-camunda-action-chip--open {
+  border-color: #86efac;
+  background: linear-gradient(180deg, #ffffff 0%, #ecfdf5 100%);
+  color: #047857;
+}
+
+.pmg-camunda-action-chip--open:hover:not(:disabled) {
+  background: #d1fae5;
+  border-color: #10b981;
+  color: #065f46;
+}
+
+.pmg-camunda-action-count {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(67, 56, 202, 0.12);
+  color: #4338ca;
+  font-size: 10px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pmg-camunda-call-link.is-disabled,
+.pmg-camunda-call-link:disabled {
+  cursor: default;
+  opacity: 0.9;
+  background: #fff7ed;
+  border-color: #fdba74;
+  color: #c2410c;
+}
+
+.pmg-camunda-call-link-icon {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.pmg-camunda-call-link-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pmg-camunda-call-link-text strong {
+  font-weight: 800;
+}
+
+.pmg-camunda-call-link-file {
+  display: none;
+  font-size: 10px;
+  font-weight: 500;
+  color: #64748b;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (min-width: 900px) {
+  .pmg-camunda-call-link-file {
+    display: inline;
+  }
+}
+
+/* Mini popup I/O — à côté de l'activité (ne la masque pas) */
+.pmg-camunda-io-veil {
+  display: none !important;
+}
+
+.pmg-camunda-io-popup {
+  position: absolute;
+  z-index: 50;
+  width: 210px;
+  max-width: min(210px, 46vw);
+  transform: translate(0, -50%) scale(0.96);
+  opacity: 0;
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.16);
+  overflow: hidden;
+  font-family: inherit;
+  pointer-events: auto;
+}
+
+.pmg-camunda-io-popup--right {
+  transform: translate(0, -50%) scale(0.96);
+}
+
+.pmg-camunda-io-popup--left {
+  transform: translate(-100%, -50%) scale(0.96);
+}
+
+.pmg-camunda-io-popup.is-open {
+  opacity: 1;
+}
+
+.pmg-camunda-io-popup--right.is-open {
+  transform: translate(0, -50%) scale(1);
+}
+
+.pmg-camunda-io-popup--left.is-open {
+  transform: translate(-100%, -50%) scale(1);
+}
+
+.pmg-camunda-io-popup-head--mini {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+
+.pmg-camunda-io-mini-title {
+  font-size: 11px;
+  font-weight: 800;
+  color: #4338ca;
+  letter-spacing: 0.02em;
+}
+
+.pmg-camunda-io-close {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 6px;
+  background: rgba(148, 163, 184, 0.15);
+  color: #475569;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.pmg-camunda-io-close:hover {
+  background: rgba(239, 68, 68, 0.12);
+  color: #dc2626;
+}
+
+.pmg-camunda-io-popup-body--mini {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 7px;
+}
+
+.pmg-camunda-io-col {
+  border-radius: 8px;
+  padding: 6px;
+  min-height: 0;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+}
+
+.pmg-camunda-io-col--in {
+  background: #f8fbff;
+  border-color: #bfdbfe;
+}
+
+.pmg-camunda-io-col--out {
+  background: #f6fdf9;
+  border-color: #a7f3d0;
+}
+
+.pmg-camunda-io-col-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 800;
+  color: #334155;
+  margin-bottom: 5px;
+}
+
+.pmg-camunda-io-col--in .pmg-camunda-io-col-head { color: #1d4ed8; }
+.pmg-camunda-io-col--out .pmg-camunda-io-col-head { color: #047857; }
+
+.pmg-camunda-io-badge {
+  margin-left: auto;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.06);
+  font-size: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pmg-camunda-io-chips {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 96px;
+  overflow-y: auto;
+}
+
+.pmg-camunda-io-chip {
+  margin: 0;
+  border-radius: 4px;
+  padding: 2px 5px;
+  font-size: 10px;
+  line-height: 1.25;
+}
+
+.pmg-camunda-io-chip code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9.5px;
+  word-break: break-all;
+}
+
+.pmg-camunda-io-chip--in {
+  background: rgba(59, 130, 246, 0.1);
+  color: #1e40af;
+  border: 1px solid rgba(59, 130, 246, 0.18);
+}
+
+.pmg-camunda-io-chip--out {
+  background: rgba(16, 185, 129, 0.1);
+  color: #065f46;
+  border: 1px solid rgba(16, 185, 129, 0.18);
+}
+
+.pmg-camunda-io-empty {
+  font-size: 10px;
+  color: #94a3b8;
+  font-style: italic;
+  padding: 2px 0;
+}
+
 .pmg-camunda-toolbar-actions {
   display: flex;
   gap: 6px;
