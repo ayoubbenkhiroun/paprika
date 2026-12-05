@@ -35,6 +35,68 @@ window.isPmgBypassMigrationLabel = function(text) {
   return /bypass\s*migration/i.test(String(text || ''));
 };
 
+/** Identifiants FEEL simples dans une expression (=migration, =migration_loop + 1, …). */
+window.extractPmgFeelIdentifiers = function(expr) {
+  const s = String(expr || '').replace(/^=/, '').trim();
+  if (!s) return [];
+  const skip = new Set([
+    'true', 'false', 'null', 'if', 'then', 'else', 'and', 'or', 'not',
+    'number', 'string', 'upper', 'lower', 'case', 'defined', 'is', 'in',
+    'list', 'map', 'context', 'for', 'return', 'every', 'some', 'satisfies'
+  ]);
+  const out = [];
+  const re = /[a-zA-Z_][a-zA-Z0-9_]*/g;
+  let m;
+  while ((m = re.exec(s))) {
+    const id = m[0];
+    if (skip.has(id.toLowerCase())) continue;
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+};
+
+/**
+ * Ordonne les activités pour l'Excel en DFS arbre (Call Activity → tout son contenu → frère).
+ * Garantit la lisibilité demandée : N1 → N2A → N3A1/A2 → N2B…
+ */
+window.orderPmgActivitiesForExcel = function(acts, mode) {
+  const modeUse = mode || window.pmgActivityOrderMode || 'flow';
+  const sorted = window.sortPmgActivities(acts || [], modeUse);
+  if (modeUse !== 'flow' || typeof window.buildPmgActivityForest !== 'function' || !sorted.length) {
+    return sorted;
+  }
+  const { roots } = window.buildPmgActivityForest(sorted);
+  const byUid = new Map(sorted.map((a) => [a.uniqueId || a.id, a]));
+  const out = [];
+  const seen = new Set();
+  const visit = (nodes) => {
+    const list = [...(nodes || [])].sort((a, b) => {
+      const foA = a.flowOrder != null ? a.flowOrder : 9999;
+      const foB = b.flowOrder != null ? b.flowOrder : 9999;
+      if (foA !== foB) return foA - foB;
+      return (a.xmlOrder || 0) - (b.xmlOrder || 0);
+    });
+    list.forEach((node) => {
+      const key = node.uniqueId || node.id;
+      const src = byUid.get(key) || node;
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        out.push(src);
+      }
+      if (node.children && node.children.length) visit(node.children);
+    });
+  };
+  visit(roots);
+  sorted.forEach((a) => {
+    const key = a.uniqueId || a.id;
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      out.push(a);
+    }
+  });
+  return out;
+};
+
 /** "Si [LP 47?] = \"oui\"" → "[LP 47?] = \"oui\"" */
 window.formatPmgApplicableConditionPart = function(composedCond) {
   return String(composedCond || '').replace(/^Si\s+/i, '').trim();
@@ -9829,6 +9891,8 @@ function extractIoForNode(node) {
       }
 
       // 5. Zeebe <zeebe:script expression="..." resultVariable="..." />
+      //    Ex. save migration: expression="=migration" resultVariable="old_migration"
+      //    → Input = migration, Output = old_migration
       if (childLocal === 'script' && isPmgZeebeNode(child)) {
         const resultVar = child.getAttribute('resultVariable') || '';
         const expr = child.getAttribute('expression') || '';
@@ -9836,6 +9900,15 @@ function extractIoForNode(node) {
           const formatted = formatPmgVariable(resultVar, expr, '');
           pushOutput(formatted, expr, resultVar);
         }
+        // Variables lues dans l'expression FEEL → Inputs
+        const feelIds = (typeof window.extractPmgFeelIdentifiers === 'function')
+          ? window.extractPmgFeelIdentifiers(expr)
+          : [];
+        feelIds.forEach((id) => {
+          if (!id || id === resultVar) return;
+          const formatted = formatPmgVariable(id, '', '');
+          pushInput(formatted, '', id);
+        });
         continue;
       }
 
@@ -10705,7 +10778,229 @@ window.exportPmgCSV = function() {
   dl(csv, `pmg_matrice_${window.pmgProcessDetails?.id || 'process'}.csv`, 'text/csv');
 };
 
-window.exportPmgExcel = function() {
+/** Liste des projets racine disponibles pour l'export Excel. */
+window.getPmgExcelExportRoots = function() {
+  const batch = window.pmgBatchResult;
+  if (batch && batch.rootProcesses && batch.rootProcesses.length) return batch.rootProcesses;
+  if (batch && batch.rootProcess) return [batch.rootProcess];
+  const name = document.getElementById('pmgProcessNameStep')?.value
+    || document.getElementById('pmgProcessName')?.value
+    || 'Processus Principal';
+  const id = document.getElementById('pmgProcessIdStep')?.value
+    || document.getElementById('pmgProcessId')?.value
+    || 'P1';
+  return [{ id, name }];
+};
+
+window.closePmgExcelExportModal = function() {
+  const host = document.getElementById('pmgExcelExportModalHost');
+  if (host) host.remove();
+  if (window._pmgExcelExportEscHandler) {
+    document.removeEventListener('keydown', window._pmgExcelExportEscHandler);
+    window._pmgExcelExportEscHandler = null;
+  }
+};
+
+/** Ouvre le choix d'export : tous les projets (1 fichier) ou sélection de projet(s). */
+window.openPmgExcelExportModal = function() {
+  const allActs = (window.pmgTempSubprocesses && window.pmgTempSubprocesses.length)
+    ? window.pmgTempSubprocesses
+    : (window.pmgActivities || []);
+  if (!allActs || allActs.length === 0) {
+    alert('La matrice PMG est vide. Veuillez charger des processus BPMN.');
+    return;
+  }
+
+  const roots = window.getPmgExcelExportRoots();
+  // Un seul projet → export direct (pas de choix utile)
+  if (roots.length <= 1) {
+    window.exportPmgExcel({ projectIds: 'all' });
+    return;
+  }
+
+  window.closePmgExcelExportModal();
+
+  const countFor = (rootId) => allActs.filter(a => a && a.rootParentId === rootId).length;
+  const totalActs = allActs.length;
+
+  const projectRows = roots.map((r, idx) => {
+    const cnt = countFor(r.id);
+    return `
+      <label class="pmg-excel-export-project-row" style="display:flex; align-items:center; gap:10px; padding:10px 12px; border:1px solid var(--border-color, #e2e8f0); border-radius:10px; background:var(--bg-card, #fff); cursor:pointer; user-select:none;">
+        <input type="checkbox" class="pmg-excel-export-proj-cb" value="${escAttr(r.id)}" checked
+          onchange="window.refreshPmgExcelExportModalActions()"
+          style="width:16px; height:16px; accent-color:var(--brand-primary, #2563eb); cursor:pointer; flex-shrink:0;">
+        <span style="flex:1; min-width:0;">
+          <span style="font-size:13px; font-weight:700; color:var(--text-primary, #0f172a);">🏛️ P${idx + 1} : ${escHtml(r.name || r.id)}</span>
+          <span style="display:block; margin-top:2px; font-size:11px; color:var(--text-secondary, #64748b);">${cnt} activité${cnt > 1 ? 's' : ''}</span>
+        </span>
+      </label>
+    `;
+  }).join('');
+
+  const host = document.createElement('div');
+  host.id = 'pmgExcelExportModalHost';
+  host.innerHTML = `
+    <div style="position:fixed; inset:0; background:rgba(15, 23, 42, 0.55); z-index:10000; display:flex; align-items:center; justify-content:center; padding:20px; backdrop-filter:blur(3px);" onclick="if(event.target===this) closePmgExcelExportModal();">
+      <div style="background:var(--bg-card, #ffffff); border:1px solid var(--border-color, #e2e8f0); border-radius:14px; max-width:560px; width:100%; box-shadow:0 24px 60px rgba(15, 23, 42, 0.28); overflow:hidden; animation:fadeIn 0.16s ease-out;">
+        <div style="display:flex; align-items:flex-start; gap:14px; padding:20px 22px 14px;">
+          <div style="width:42px; height:42px; border-radius:12px; background:rgba(16, 185, 129, 0.12); color:#059669; display:flex; align-items:center; justify-content:center; font-size:20px; flex-shrink:0;">📊</div>
+          <div style="flex:1; min-width:0;">
+            <div style="font-size:15.5px; font-weight:700; color:var(--text-primary, #0f172a); line-height:1.35;">Exporter le Rapport PMG (Excel)</div>
+            <div style="margin-top:6px; font-size:13px; color:var(--text-secondary, #475569); line-height:1.5;">
+              ${roots.length} projets importés · ${totalActs} activités. Choisissez le périmètre d’export.
+            </div>
+          </div>
+          <button type="button" class="btn-ghost" onclick="closePmgExcelExportModal()" style="width:30px; height:30px; padding:0; justify-content:center; flex-shrink:0; font-size:14px;" aria-label="Fermer">✕</button>
+        </div>
+
+        <div style="padding:0 22px 8px; display:flex; flex-direction:column; gap:10px;">
+          <label id="pmgExcelExportModeAll" style="display:flex; gap:12px; align-items:flex-start; padding:12px 14px; border:2px solid var(--brand-primary, #2563eb); border-radius:12px; background:rgba(37, 99, 235, 0.06); cursor:pointer;">
+            <input type="radio" name="pmgExcelExportMode" value="all" checked
+              onchange="window.setPmgExcelExportMode('all')"
+              style="margin-top:3px; accent-color:var(--brand-primary, #2563eb); cursor:pointer;">
+            <span>
+              <span style="display:block; font-size:13.5px; font-weight:700; color:var(--text-primary, #0f172a);">🌐 Tous les projets — 1 fichier Excel</span>
+              <span style="display:block; margin-top:3px; font-size:12px; color:var(--text-secondary, #64748b); line-height:1.45;">Regroupe les ${roots.length} projets (P1…P${roots.length}) dans une seule matrice.</span>
+            </span>
+          </label>
+
+          <label id="pmgExcelExportModeSelect" style="display:flex; gap:12px; align-items:flex-start; padding:12px 14px; border:1px solid var(--border-color, #e2e8f0); border-radius:12px; background:var(--bg-card, #fff); cursor:pointer;">
+            <input type="radio" name="pmgExcelExportMode" value="select"
+              onchange="window.setPmgExcelExportMode('select')"
+              style="margin-top:3px; accent-color:var(--brand-primary, #2563eb); cursor:pointer;">
+            <span>
+              <span style="display:block; font-size:13.5px; font-weight:700; color:var(--text-primary, #0f172a);">🎯 Choisir le(s) projet(s) à exporter</span>
+              <span style="display:block; margin-top:3px; font-size:12px; color:var(--text-secondary, #64748b); line-height:1.45;">Cochez un ou plusieurs projets — exportés dans un même fichier.</span>
+            </span>
+          </label>
+
+          <div id="pmgExcelExportProjectList" style="display:none; flex-direction:column; gap:8px; max-height:240px; overflow-y:auto; padding:4px 2px 2px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:2px;">
+              <span style="font-size:11.5px; font-weight:600; color:var(--text-secondary, #64748b);">Projets à inclure</span>
+              <span style="display:flex; gap:6px;">
+                <button type="button" class="btn-ghost" style="padding:2px 8px; font-size:11px; height:26px;" onclick="window.setPmgExcelExportAllChecked(true)">Tout cocher</button>
+                <button type="button" class="btn-ghost" style="padding:2px 8px; font-size:11px; height:26px;" onclick="window.setPmgExcelExportAllChecked(false)">Tout décocher</button>
+              </span>
+            </div>
+            ${projectRows}
+          </div>
+
+          <div style="margin-top:4px; padding:12px 14px; border:1px solid var(--border-color, #e2e8f0); border-radius:12px; background:var(--bg-hover, #f8fafc);">
+            <div style="font-size:12.5px; font-weight:700; color:var(--text-primary, #0f172a); margin-bottom:8px;">Format des lignes Excel</div>
+            <label style="display:flex; gap:10px; align-items:flex-start; margin-bottom:8px; cursor:pointer;">
+              <input type="radio" name="pmgExcelExportIoFormat" value="compact" checked style="margin-top:3px; accent-color:var(--brand-primary, #2563eb);">
+              <span>
+                <span style="font-size:13px; font-weight:700;">Compact — 1 activité / ligne</span>
+                <span style="display:block; font-size:11.5px; color:var(--text-secondary, #64748b);">I/O regroupés dans la cellule (beaucoup moins de lignes, plus lisible).</span>
+              </span>
+            </label>
+            <label style="display:flex; gap:10px; align-items:flex-start; cursor:pointer;">
+              <input type="radio" name="pmgExcelExportIoFormat" value="detailed" style="margin-top:3px; accent-color:var(--brand-primary, #2563eb);">
+              <span>
+                <span style="font-size:13px; font-weight:700;">Détaillé — 1 variable I/O / ligne</span>
+                <span style="display:block; font-size:11.5px; color:var(--text-secondary, #64748b);">Utile pour filtres Excel fins sur chaque variable.</span>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div style="display:flex; justify-content:flex-end; align-items:center; gap:10px; padding:14px 22px; border-top:1px solid var(--border-color, #e2e8f0); background:var(--bg-hover, #f8fafc); margin-top:12px;">
+          <button type="button" class="btn-ghost" onclick="closePmgExcelExportModal()">Annuler</button>
+          <button type="button" id="btnConfirmPmgExcelExport" class="btn-primary" style="font-weight:700;" onclick="window.confirmPmgExcelExport()">
+            📊 Exporter Excel
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(host);
+
+  window._pmgExcelExportEscHandler = (e) => {
+    if (e.key === 'Escape') window.closePmgExcelExportModal();
+  };
+  document.addEventListener('keydown', window._pmgExcelExportEscHandler);
+  window.setPmgExcelExportMode('all');
+};
+
+window.setPmgExcelExportMode = function(mode) {
+  const list = document.getElementById('pmgExcelExportProjectList');
+  const modeAll = document.getElementById('pmgExcelExportModeAll');
+  const modeSelect = document.getElementById('pmgExcelExportModeSelect');
+  const radios = document.querySelectorAll('input[name="pmgExcelExportMode"]');
+  radios.forEach((r) => { r.checked = r.value === mode; });
+
+  const activeBorder = '2px solid var(--brand-primary, #2563eb)';
+  const idleBorder = '1px solid var(--border-color, #e2e8f0)';
+  const activeBg = 'rgba(37, 99, 235, 0.06)';
+  const idleBg = 'var(--bg-card, #fff)';
+
+  if (modeAll) {
+    modeAll.style.border = mode === 'all' ? activeBorder : idleBorder;
+    modeAll.style.background = mode === 'all' ? activeBg : idleBg;
+  }
+  if (modeSelect) {
+    modeSelect.style.border = mode === 'select' ? activeBorder : idleBorder;
+    modeSelect.style.background = mode === 'select' ? activeBg : idleBg;
+  }
+  if (list) list.style.display = mode === 'select' ? 'flex' : 'none';
+  window.refreshPmgExcelExportModalActions();
+};
+
+window.setPmgExcelExportAllChecked = function(checked) {
+  document.querySelectorAll('.pmg-excel-export-proj-cb').forEach((cb) => { cb.checked = !!checked; });
+  window.refreshPmgExcelExportModalActions();
+};
+
+window.refreshPmgExcelExportModalActions = function() {
+  const btn = document.getElementById('btnConfirmPmgExcelExport');
+  if (!btn) return;
+  const mode = document.querySelector('input[name="pmgExcelExportMode"]:checked')?.value || 'all';
+  if (mode === 'all') {
+    btn.disabled = false;
+    btn.style.opacity = '1';
+    btn.textContent = '📊 Exporter tous les projets';
+    return;
+  }
+  const n = document.querySelectorAll('.pmg-excel-export-proj-cb:checked').length;
+  btn.disabled = n === 0;
+  btn.style.opacity = n === 0 ? '0.55' : '1';
+  btn.textContent = n === 0
+    ? '📊 Sélectionnez un projet'
+    : (n === 1 ? '📊 Exporter 1 projet' : `📊 Exporter ${n} projets`);
+};
+
+window.confirmPmgExcelExport = function() {
+  const mode = document.querySelector('input[name="pmgExcelExportMode"]:checked')?.value || 'all';
+  let projectIds = 'all';
+  if (mode === 'select') {
+    projectIds = Array.from(document.querySelectorAll('.pmg-excel-export-proj-cb:checked')).map(cb => cb.value);
+    if (!projectIds.length) {
+      alert('Sélectionnez au moins un projet à exporter.');
+      return;
+    }
+  }
+  const ioFormat = document.querySelector('input[name="pmgExcelExportIoFormat"]:checked')?.value || 'compact';
+  window.closePmgExcelExportModal();
+  window.exportPmgExcel({ projectIds, compactIo: ioFormat !== 'detailed' });
+};
+
+/**
+ * Export Excel stylisé de la matrice PMG.
+ * @param {object} [options]
+ * @param {string|string[]} [options.projectIds] 'all' | id | liste d'ids rootParentId
+ * @param {boolean} [options.compactIo=true] true = 1 activité/ligne (I/O regroupés) ; false = 1 variable/ligne
+ */
+window.exportPmgExcel = function(options) {
+  const opts = (options && typeof options === 'object' && !Array.isArray(options)) ? options : {};
+  // Compat : ancien appel exportPmgExcel('all') ou exportPmgExcel(['id'])
+  let rawScope = opts.projectIds;
+  if (rawScope == null && (typeof options === 'string' || Array.isArray(options))) {
+    rawScope = options;
+  }
+  // Par défaut : format compact (répond à la remarque « trop de lignes »)
+  const compactIo = opts.compactIo !== false;
+
   // Préférer les données wizard (éditions étape 3–5) puis fallback catalogue
   const allActs = (window.pmgTempSubprocesses && window.pmgTempSubprocesses.length)
     ? window.pmgTempSubprocesses
@@ -10714,6 +11009,25 @@ window.exportPmgExcel = function() {
     alert("La matrice PMG est vide. Veuillez charger des processus BPMN.");
     return;
   }
+
+  const allRoots = window.getPmgExcelExportRoots();
+  let scopeSet = null; // null = tous les projets
+  if (rawScope != null && rawScope !== 'all') {
+    const ids = Array.from(new Set((Array.isArray(rawScope) ? rawScope : [rawScope]).filter(Boolean)));
+    const validIds = ids.filter(id => allRoots.some(r => r && r.id === id));
+    if (!validIds.length) {
+      alert('Aucun projet valide sélectionné pour l’export.');
+      return;
+    }
+    // Sous-ensemble strict → filtrer ; sélection = tous les projets → export global
+    if (validIds.length < allRoots.length) {
+      scopeSet = new Set(validIds);
+    }
+  }
+
+  const scopedRoots = scopeSet
+    ? allRoots.filter(r => r && scopeSet.has(r.id))
+    : allRoots.slice();
 
   // getPmgFilteredActivities applique déjà type + profondeur d'arbre
   let activitiesToExport = typeof window.getPmgFilteredActivities === 'function'
@@ -10733,8 +11047,15 @@ window.exportPmgExcel = function() {
       : allActs;
   }
 
+  // Filtrer au périmètre projet choisi (sans dépendre du filtre parent UI)
+  if (scopeSet) {
+    activitiesToExport = (activitiesToExport || []).filter(a => a && a.rootParentId && scopeSet.has(a.rootParentId));
+  }
+
   if (!activitiesToExport || activitiesToExport.length === 0) {
-    alert("Aucune activité ne correspond aux filtres sélectionnés (types / profondeur).");
+    alert(scopeSet
+      ? "Aucune activité pour le(s) projet(s) sélectionné(s) avec les filtres actifs (types / profondeur)."
+      : "Aucune activité ne correspond aux filtres sélectionnés (types / profondeur).");
     return;
   }
 
@@ -10759,18 +11080,44 @@ window.exportPmgExcel = function() {
     return s;
   }
 
-  const batch = window.pmgBatchResult;
-  const roots = (batch && batch.rootProcesses && batch.rootProcesses.length > 0)
-    ? batch.rootProcesses
+  const roots = scopedRoots.length
+    ? scopedRoots
     : [{ id: 'P1', name: document.getElementById('pmgProcessNameStep')?.value || document.getElementById('pmgProcessName')?.value || 'Processus Principal' }];
 
-  let rootTitles = roots.map((r, i) => `P${i + 1}: ${r.name || r.id}`).join(' & ');
+  // Titres : conserver la numérotation P1/P2… d'origine (index dans allRoots)
+  let rootTitles = roots.map((r) => {
+    const globalIdx = allRoots.findIndex(x => x && x.id === r.id);
+    const num = globalIdx >= 0 ? globalIdx + 1 : 1;
+    return `P${num}: ${r.name || r.id}`;
+  }).join(' & ');
   if (!rootTitles) rootTitles = document.getElementById('pmgProcessNameStep')?.value || 'Matrice PMG';
 
-  const processId = document.getElementById('pmgProcessIdStep')?.value || document.getElementById('pmgProcessId')?.value || 'matrice_pmg';
-  const owner = document.getElementById('pmgProcessOwnerStep')?.value || document.getElementById('pmgProcessOwner')?.value || 'Direction Métier';
-  const exporter = document.getElementById('pmgExporterStep')?.value || document.getElementById('pmgExporter')?.value || 'Équipe PMG';
-  const badges = document.getElementById('pmgProjectBadgesStep')?.value || 'CDD / CPE / SGP / SP0 / DMN';
+  // Métadonnées : scope mono-projet → meta sauvegardée du projet ; sinon champs wizard / agrégat
+  let processId = document.getElementById('pmgProcessIdStep')?.value || document.getElementById('pmgProcessId')?.value || 'matrice_pmg';
+  let owner = document.getElementById('pmgProcessOwnerStep')?.value || document.getElementById('pmgProcessOwner')?.value || 'Direction Métier';
+  let exporter = document.getElementById('pmgExporterStep')?.value || document.getElementById('pmgExporter')?.value || 'Équipe PMG';
+  let badges = document.getElementById('pmgProjectBadgesStep')?.value || 'CDD / CPE / SGP / SP0 / DMN';
+
+  if (scopeSet && roots.length === 1) {
+    const rid = roots[0].id;
+    const saved = (window.pmgProjectMetadataById && window.pmgProjectMetadataById[rid]) || null;
+    const built = (typeof window.buildPmgMetadataForScope === 'function')
+      ? window.buildPmgMetadataForScope(window.pmgBatchResult, rid, activitiesToExport)
+      : null;
+    const meta = saved ? { ...(built || {}), ...saved } : (built || {});
+    if (meta.id) processId = meta.id;
+    if (meta.owner) owner = meta.owner;
+    if (meta.exporter) exporter = meta.exporter;
+    if (meta.badges) badges = meta.badges;
+  } else if (!scopeSet && typeof window.buildPmgMetadataForScope === 'function' && allRoots.length > 1) {
+    const meta = window.buildPmgMetadataForScope(window.pmgBatchResult, 'all', activitiesToExport);
+    if (meta) {
+      if (meta.id) processId = meta.id;
+      if (meta.owner) owner = meta.owner;
+      if (meta.exporter) exporter = meta.exporter;
+      if (meta.badges) badges = meta.badges;
+    }
+  }
 
   // Nb de colonnes hiérarchiques = profondeur choisie (ex. 4 → N0..N3 ; 6 → N0..N5)
   const treeMax = typeof window.getPmgTreeMaxLevel === 'function'
@@ -10788,7 +11135,10 @@ window.exportPmgExcel = function() {
   const metaCols = 8; // Entité, Groupe, In, Out, Mode, Cas, Parent, Commentaire
   const totalCols = hierCount + metaCols;
 
-  const sortedActivities = window.sortPmgActivities(activitiesToExport, window.pmgActivityOrderMode || 'flow');
+  // DFS Call Activity → contenu complet → frère (lisibilité arborescente)
+  const sortedActivities = (typeof window.orderPmgActivitiesForExcel === 'function')
+    ? window.orderPmgActivitiesForExcel(activitiesToExport, window.pmgActivityOrderMode || 'flow')
+    : window.sortPmgActivities(activitiesToExport, window.pmgActivityOrderMode || 'flow');
 
   // Index pour remonter les ancêtres (sur le lot filtré + lot complet pour ne pas casser la chaîne)
   const nodeMapByUniqueId = new Map();
@@ -10864,7 +11214,8 @@ window.exportPmgExcel = function() {
 
     const inList = Array.from(new Set((act.inputs || []).map(cleanVarName).filter(Boolean)));
     const outList = Array.from(new Set((act.outputs || []).map(cleanVarName).filter(Boolean)));
-    const rowCount = Math.max(inList.length, outList.length, 1);
+    // compactIo : 1 ligne / activité (I/O dans la cellule) — sinon 1 variable / ligne
+    const rowCount = compactIo ? 1 : Math.max(inList.length, outList.length, 1);
 
     const block = {
       entity: entityVal,
@@ -10931,11 +11282,27 @@ window.exportPmgExcel = function() {
   // Structure simple (pas de table imbriquée / <p> / <div>) — Excel conserve 1 seule ligne
   const brSame = '<br style="mso-data-placement:same-cell;">';
   const chipLine = (text) => `<font color="#000000" style="font-size:8pt; font-weight:700;"><b>${escHtml(text)}</b></font>`;
-  const joinChips = (items) => items.map(chipLine).join(brSame);
-  const slicerGroupHtml = uniqueGroups.length ? joinChips(uniqueGroups) : '<font color="#000000"><b>—</b></font>';
-  const slicerEntHtml = uniqueEntities.length ? joinChips(uniqueEntities) : '<font color="#000000"><b>—</b></font>';
-  const yellowLineCount = Math.max(uniqueGroups.length, uniqueEntities.length, 2) + 1;
-  const yellowRowHeightPt = Math.max(90, Math.min(220, yellowLineCount * 12 + 28));
+  // Groupes / entités en ligne (utilise la largeur G–J) plutôt qu'une liste verticale
+  const packChipsHtml = (items, perLine = 3) => {
+    if (!items.length) return '<font color="#000000"><b>—</b></font>';
+    const lines = [];
+    for (let i = 0; i < items.length; i += perLine) {
+      lines.push(items.slice(i, i + perLine).map(chipLine).join(' &nbsp;•&nbsp; '));
+    }
+    return lines.join(brSame);
+  };
+  const packChipsText = (items, perLine = 3) => {
+    if (!items.length) return '—';
+    const lines = [];
+    for (let i = 0; i < items.length; i += perLine) {
+      lines.push(items.slice(i, i + perLine).join('  •  '));
+    }
+    return lines.join('\n');
+  };
+  const slicerGroupHtml = packChipsHtml(uniqueGroups, 3);
+  const slicerEntHtml = packChipsHtml(uniqueEntities, 4);
+  const yellowLineCount = Math.max(2, Math.ceil(uniqueGroups.length / 3), Math.ceil(uniqueEntities.length / 4)) + 1;
+  const yellowRowHeightPt = Math.max(48, Math.min(120, yellowLineCount * 14 + 24));
 
   const yCell = `background-color:#FFC000; color:#000000; border:1px solid #000000; vertical-align:middle; padding:10px 8px; height:${yellowRowHeightPt}pt; mso-height-source:userset;`;
 
@@ -10946,10 +11313,10 @@ window.exportPmgExcel = function() {
   const metaHeaders = [
     { w: 110, title: 'Entité', sub: '' },
     { w: 170, title: 'Groupe Utilisateur', sub: 'Candidate Group' },
-    { w: 220, title: 'Input (Quoi)', sub: '1 variable / ligne' },
-    { w: 220, title: 'Output (Quoi)', sub: '1 variable / ligne' },
+    { w: 220, title: 'Input (Quoi)', sub: compactIo ? 'Variables regroupées' : '1 variable / ligne' },
+    { w: 220, title: 'Output (Quoi)', sub: compactIo ? 'Variables regroupées' : '1 variable / ligne' },
     { w: 130, title: 'Mode de Réalisation', sub: 'Auto / Manuelle / SP0' },
-    { w: 170, title: 'Applicable dans quel cas ?', sub: 'Condition / Règle' },
+    { w: 170, title: 'Applicable dans quel cas ?', sub: 'Condition / Règle BPMN' },
     { w: 150, title: 'Processus Parent', sub: 'Origine BPMN' },
     { w: 230, title: 'Commentaires / Doc', sub: 'Spécifications' }
   ];
@@ -10960,15 +11327,24 @@ window.exportPmgExcel = function() {
     const subColor = isFinale ? '#FDE047' : '#BFDBFE';
     const subLabel = isFinale ? `Niveau N${i} (Finale)` : `Niveau N${i}`;
     const w = i === 0 ? 170 : (isFinale ? 240 : 190);
-    hierThHtml += `<th x:autofilter="all" style="width:${w}px; ${thBase}">${thTitle(hierTitle(i))}${brSame}${thSub(subLabel, subColor)}</th>`;
+    hierThHtml += `<th x:autofilter="all" bgcolor="#002060" style="width:${w}px; ${thBase}">${thTitle(hierTitle(i))}${brSame}${thSub(subLabel, subColor)}</th>`;
   }
   let metaThHtml = '';
   metaHeaders.forEach((h) => {
-    metaThHtml += `<th x:autofilter="all" style="width:${h.w}px; ${thBase}">${thTitle(h.title)}${h.sub ? brSame + thSub(h.sub, '#BFDBFE') : ''}</th>`;
+    metaThHtml += `<th x:autofilter="all" bgcolor="#002060" style="width:${h.w}px; ${thBase}">${thTitle(h.title)}${h.sub ? brSame + thSub(h.sub, '#BFDBFE') : ''}</th>`;
   });
 
-  const headerRows = 2;
-  const lastDataRow = totalExcelDataRows + headerRows;
+  // Ligne 1 = bandeau jaune (défile au scroll).
+  // Ligne 2 = en-têtes bleus (restent visibles via Tableau Excel / sticky header).
+  // Excel ne peut PAS figer la L2 sans la L1 avec FreezePanes classique :
+  // on n'utilise PAS FreezePanes sur L1+L2 ; on s'appuie sur un Tableau Excel
+  // (headerRow = L2) pour garder la ligne bleue collante pendant que le jaune disparaît.
+  const bannerRows = 1;
+  const headerRows = 1;
+  const lastDataRow = bannerRows + headerRows + totalExcelDataRows;
+  const filterStartRow = 2; // en-têtes bleus
+  const yellowScrollHeightPt = Math.max(48, Math.min(90, yellowLineCount * 10 + 22));
+  const yCellScroll = `background-color:#FFC000; color:#000000; border:1px solid #000000; vertical-align:middle; padding:8px; height:${yellowScrollHeightPt}pt; mso-height-source:userset;`;
 
   let html = `
   <html xmlns:o="urn:schemas-microsoft-com:office:office"
@@ -10984,15 +11360,10 @@ window.exportPmgExcel = function() {
       <x:Name>PMG Matrice</x:Name>
       <x:WorksheetOptions>
        <x:DisplayGridlines/>
-       <x:FreezePanes/>
-       <x:FrozenNoSplit/>
-       <x:SplitHorizontal>${headerRows}</x:SplitHorizontal>
-       <x:TopRowBottomPane>${headerRows}</x:TopRowBottomPane>
-       <x:SplitVertical>1</x:SplitVertical>
-       <x:LeftColumnRightPane>1</x:LeftColumnRightPane>
-       <x:AutoFilter x:Range="R2C1:R${lastDataRow}C${totalCols}" xmlns="urn:schemas-microsoft-com:office:excel"/>
+       <!-- Pas de FreezePanes : provoque duplication L1/L2 et/ou col A dans Excel -->
+       <x:AutoFilter x:Range="R${filterStartRow}C1:R${lastDataRow}C${totalCols}" xmlns="urn:schemas-microsoft-com:office:excel"/>
       </x:WorksheetOptions>
-      <x:AutoFilter x:Range="R2C1:R${lastDataRow}C${totalCols}" xmlns="urn:schemas-microsoft-com:office:excel"/>
+      <x:AutoFilter x:Range="R${filterStartRow}C1:R${lastDataRow}C${totalCols}" xmlns="urn:schemas-microsoft-com:office:excel"/>
      </x:ExcelWorksheet>
     </x:ExcelWorksheets>
    </x:ExcelWorkbook>
@@ -11006,32 +11377,37 @@ window.exportPmgExcel = function() {
   </style>
   </head>
   <body>
-    <table>
-      <tr style="height:${yellowRowHeightPt}pt; mso-height-source:userset;">
-        <td colspan="${hierCount}" bgcolor="#FFC000" align="center" valign="middle" style="${yCell} text-align:center; font-size:13pt; font-weight:900;">
+    <table id="pmgMatriceTable">
+      <tr style="height:${yellowScrollHeightPt}pt; mso-height-source:userset;">
+        <td colspan="${hierCount}" bgcolor="#FFC000" align="center" valign="middle" style="${yCellScroll} text-align:center; font-size:13pt; font-weight:900;">
           <font color="#000000" style="font-size:13pt;"><b>${escHtml(sanitizeFormula(rootTitles))}</b></font>
         </td>
-        <td colspan="4" bgcolor="#FFC000" align="left" valign="middle" style="${yCell} text-align:left;">
+        <td colspan="4" bgcolor="#FFC000" align="left" valign="middle" style="${yCellScroll} text-align:left;">
           <font color="#000000" style="font-size:10pt;"><b>Groupe Utilisateur</b></font>${brSame}${slicerGroupHtml}
         </td>
-        <td colspan="1" bgcolor="#FFC000" align="center" valign="middle" style="${yCell} text-align:center;">
+        <td colspan="1" bgcolor="#FFC000" align="center" valign="middle" style="${yCellScroll} text-align:center;">
           <font color="#000000" style="font-size:10pt;"><b>Entités</b></font>${brSame}${slicerEntHtml}
         </td>
-        <td colspan="2" bgcolor="#FFC000" align="center" valign="middle" style="${yCell} text-align:center;">
+        <td colspan="2" bgcolor="#FFC000" align="center" valign="middle" style="${yCellScroll} text-align:center;">
           <font color="#000000" style="font-size:10pt;"><b>PILOTAGE / AVANCEMENT</b></font>${brSame}<font color="#000000" style="font-size:8.5pt; font-weight:700;">${escHtml(sanitizeFormula(owner))} &bull; ${escHtml(sanitizeFormula(exporter))}</font>
         </td>
-        <td colspan="1" bgcolor="#FFC000" align="center" valign="middle" style="${yCell} text-align:center;">
+        <td colspan="1" bgcolor="#FFC000" align="center" valign="middle" style="${yCellScroll} text-align:center;">
           <font color="#000000" style="font-size:10pt;"><b>CODE / BADGES</b></font>${brSame}<font color="#000000" style="font-size:8.5pt; font-weight:900;">${escHtml(sanitizeFormula(badges))}</font>
         </td>
       </tr>
-      <thead>
-        <tr style="height:36pt;">
-          ${hierThHtml}
-          ${metaThHtml}
-        </tr>
-      </thead>
-      <tbody>
+      <tr style="height:36pt;">
+        ${hierThHtml}
+        ${metaThHtml}
+      </tr>
   `;
+
+  const ioCellHtml = (vars) => {
+    if (!vars || !vars.length) return '';
+    if (compactIo) {
+      return vars.map(v => escHtml(sanitizeFormula(v))).join(brSame);
+    }
+    return escHtml(sanitizeFormula(vars[0] || ''));
+  };
 
   for (let i = 0; i < numActs; i++) {
     const act = actBlocks[i];
@@ -11040,8 +11416,10 @@ window.exportPmgExcel = function() {
 
     for (let r = 0; r < count; r++) {
       html += '<tr>';
-      const inVal = act.inList[r] || '';
-      const outVal = act.outList[r] || '';
+      const inVal = compactIo ? '' : (act.inList[r] || '');
+      const outVal = compactIo ? '' : (act.outList[r] || '');
+      const inHtml = compactIo ? ioCellHtml(act.inList) : escHtml(sanitizeFormula(inVal));
+      const outHtml = compactIo ? ioCellHtml(act.outList) : escHtml(sanitizeFormula(outVal));
 
       // N0 : répéter le nom du processus parent sur chaque ligne + colonne figée → toujours visible au scroll
       const n0Val = act.colN0 || act.parentProcess || '';
@@ -11069,8 +11447,8 @@ window.exportPmgExcel = function() {
 
         html += `<td rowspan="${count}" style="text-align:center; font-weight:700; color:#0F172A; background:#F8FAFC; vertical-align:middle; border:1px solid #000000;">${escHtml(sanitizeFormula(act.entity))}</td>`;
         html += `<td rowspan="${count}" style="text-align:left; font-family:'Cascadia Code', Consolas, Calibri, monospace; font-size:8.5pt; color:#0F172A; vertical-align:middle; border:1px solid #000000; padding-left:8px;">${escHtml(sanitizeFormula(act.userGroup))}</td>`;
-        html += `<td style="color:#1E3A8A; font-family:'Cascadia Code', Consolas, Calibri, sans-serif; font-size:8.5pt; padding:5px 8px; font-weight:600; border:1px solid #000000;">${escHtml(sanitizeFormula(inVal))}</td>`;
-        html += `<td style="color:#1E3A8A; font-family:'Cascadia Code', Consolas, Calibri, sans-serif; font-size:8.5pt; padding:5px 8px; font-weight:600; border:1px solid #000000;">${escHtml(sanitizeFormula(outVal))}</td>`;
+        html += `<td style="color:#1E3A8A; font-family:'Cascadia Code', Consolas, Calibri, sans-serif; font-size:8.5pt; padding:5px 8px; font-weight:600; border:1px solid #000000; vertical-align:top;">${inHtml}</td>`;
+        html += `<td style="color:#1E3A8A; font-family:'Cascadia Code', Consolas, Calibri, sans-serif; font-size:8.5pt; padding:5px 8px; font-weight:600; border:1px solid #000000; vertical-align:top;">${outHtml}</td>`;
 
         let modeBg = '#FFFFFF', modeColor = '#1E293B';
         if ((act.mode || '').includes('Call')) { modeBg = '#FAF5FF'; modeColor = '#6D28D9'; }
@@ -11089,19 +11467,353 @@ window.exportPmgExcel = function() {
   }
 
   html += `
-      </tbody>
     </table>
   </body>
   </html>
   `;
 
-  const blob = new Blob(["\uFEFF" + html], { type: 'application/vnd.ms-excel;charset=utf-8;' });
-  const link = document.createElement('a');
-  link.href = URL.createObjectURL(blob);
-  link.setAttribute('download', `pmg_matrice_${processId || 'process'}.xls`);
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
+  const safeSlug = (s) => String(s || 'process')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 60) || 'process';
+
+  let downloadBase;
+  if (scopeSet && roots.length === 1) {
+    downloadBase = `pmg_matrice_${safeSlug(roots[0].name || roots[0].id || processId)}`;
+  } else if (scopeSet && roots.length > 1) {
+    downloadBase = `pmg_matrice_selection_${roots.length}projets`;
+  } else if (allRoots.length > 1) {
+    downloadBase = `pmg_matrice_tous_${allRoots.length}projets`;
+  } else {
+    downloadBase = `pmg_matrice_${safeSlug(processId)}`;
+  }
+
+  // Noms uniques obligatoires pour un Tableau Excel valide
+  const headerLabelsRaw = [];
+  for (let i = 0; i < hierCount; i++) headerLabelsRaw.push(hierTitle(i));
+  metaHeaders.forEach((h) => headerLabelsRaw.push(h.title));
+  const headerSeen = new Map();
+  const headerLabels = headerLabelsRaw.map((label) => {
+    let name = String(label || 'Col').replace(/[\\/*?\[\]]/g, ' ').replace(/\s+/g, ' ').trim() || 'Col';
+    const key = name.toLowerCase();
+    const n = (headerSeen.get(key) || 0) + 1;
+    headerSeen.set(key, n);
+    return n > 1 ? `${name} (${n})` : name;
+  });
+
+  const downloadBlob = (blob, fileName) => {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.setAttribute('download', fileName);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => { try { URL.revokeObjectURL(link.href); } catch (_) {} }, 2000);
+  };
+
+  const htmlBlob = new Blob(["\uFEFF" + html], { type: 'application/vnd.ms-excel;charset=utf-8;' });
+
+  /**
+   * .xlsx natif (AOA) — PAS de conversion HTML→xlsx (corrompait le fichier).
+   * L1 jaune hors tableau ; L2+ = Tableau Excel → au scroll le jaune disparaît, le bleu reste.
+   */
+  if (typeof XLSX !== 'undefined' && XLSX.utils && XLSX.write) {
+    try {
+      const joinLines = (arr) => (arr && arr.length ? arr.join('\n') : '');
+      // Bandeau jaune d'origine (sections + merges) — sans FreezePanes (évite duplication scroll)
+      const yellowRow = new Array(totalCols).fill('');
+      yellowRow[0] = String(rootTitles || 'Matrice PMG');
+      // G–J fusionnées : groupes en lignes compactes (3 / ligne) pour remplir la largeur
+      yellowRow[hierCount] = 'Groupe Utilisateur\n' + packChipsText(uniqueGroups, 3);
+      yellowRow[hierCount + 4] = 'Entités\n' + packChipsText(uniqueEntities, 4);
+      yellowRow[hierCount + 5] = 'PILOTAGE / AVANCEMENT\n' + `${owner} • ${exporter}`;
+      yellowRow[hierCount + 7] = 'CODE / BADGES\n' + String(badges || '');
+
+      const aoa = [yellowRow, headerLabels.slice()];
+
+      for (let i = 0; i < numActs; i++) {
+        const act = actBlocks[i];
+        const count = act.rowCount;
+        for (let r = 0; r < count; r++) {
+          const row = new Array(totalCols).fill('');
+          for (let c = 0; c < hierCount; c++) row[c] = act[levelKey(c)] || '';
+          row[hierCount] = act.entity || '';
+          row[hierCount + 1] = act.userGroup || '';
+          if (compactIo) {
+            row[hierCount + 2] = joinLines(act.inList);
+            row[hierCount + 3] = joinLines(act.outList);
+          } else {
+            row[hierCount + 2] = act.inList[r] || '';
+            row[hierCount + 3] = act.outList[r] || '';
+          }
+          row[hierCount + 4] = act.mode || '';
+          row[hierCount + 5] = act.applicableCase || '';
+          row[hierCount + 6] = act.parentProcess || '';
+          row[hierCount + 7] = act.comment || '';
+          aoa.push(row);
+        }
+      }
+
+      const lastDataRowX = aoa.length;
+      const lastColLetter = XLSX.utils.encode_col(totalCols - 1);
+      const tableRef = `A2:${lastColLetter}${lastDataRowX}`;
+
+      const n0ColorsByDataRow = [];
+      for (let i = 0; i < numActs; i++) {
+        const act = actBlocks[i];
+        const hex = (n0ColorMap.get(act.colN0 || '') || '#FFC000').replace(/^#/, '').toUpperCase();
+        for (let r = 0; r < act.rowCount; r++) n0ColorsByDataRow.push(hex);
+      }
+
+      const ws = XLSX.utils.aoa_to_sheet(window.sanitizeAoA ? window.sanitizeAoA(aoa) : aoa);
+      ws['!cols'] = Array.from({ length: totalCols }, (_, i) => {
+        if (i === 0) return { wch: 22 };
+        if (i < hierCount) return { wch: 28 };
+        // Bloc G–J (merge groupes) + Input/Output : largeur utile pour le texte
+        if (i >= hierCount && i <= hierCount + 3) return { wch: 22 };
+        return { wch: 18 };
+      });
+      ws['!rows'] = [{ hpt: Math.max(40, yellowScrollHeightPt) }, { hpt: 32 }];
+      ws['!merges'] = [
+        { s: { r: 0, c: 0 }, e: { r: 0, c: Math.max(0, hierCount - 1) } },
+        { s: { r: 0, c: hierCount }, e: { r: 0, c: hierCount + 3 } },
+        { s: { r: 0, c: hierCount + 4 }, e: { r: 0, c: hierCount + 4 } },
+        { s: { r: 0, c: hierCount + 5 }, e: { r: 0, c: hierCount + 6 } },
+        { s: { r: 0, c: hierCount + 7 }, e: { r: 0, c: hierCount + 7 } }
+      ].filter((m) => m.e.c > m.s.c || m.e.r > m.s.r);
+      delete ws['!views'];
+
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'PMG Matrice');
+      const xlsxOut = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+
+      const finishDownload = (buf) => {
+        downloadBlob(
+          new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
+          `${downloadBase}.xlsx`
+        );
+      };
+
+      if (typeof JSZip !== 'undefined' && typeof window.pmgInjectExcelTableStickyHeader === 'function') {
+        window.pmgInjectExcelTableStickyHeader(xlsxOut, {
+          tableRef,
+          columnNames: headerLabels,
+          totalCols,
+          lastDataRow: lastDataRowX,
+          n0ColorsByDataRow,
+          hierCount,
+          // Aucun FreezePanes : Excel duplique L1/L2 (et col A) avec ce layout
+          freezeHeaderRows: 0,
+          freezeColA: false,
+          useExcelTable: false
+        }).then(finishDownload).catch((err) => {
+          console.warn('Post-traitement xlsx impossible:', err);
+          finishDownload(xlsxOut);
+        });
+      } else {
+        finishDownload(xlsxOut);
+      }
+      return;
+    } catch (err) {
+      console.warn('Export .xlsx impossible, fallback .xls:', err);
+    }
+  }
+
+  downloadBlob(htmlBlob, `${downloadBase}.xls`);
+};
+
+/**
+ * Post-traitement xlsx PMG :
+ * - styles jaune #FFC000 / bleu #002060
+ * - FreezePanes L1+L2 uniquement (pas col A : merges jaune A↔B → duplication)
+ * - AutoFilter sur L2 (pas de Tableau Excel : conflit sticky + freeze → duplication)
+ */
+window.pmgInjectExcelTableStickyHeader = async function(xlsxArrayBuffer, opts) {
+  const options = opts || {};
+  const tableRef = options.tableRef || 'A2:Z100';
+  const columnNames = Array.isArray(options.columnNames) ? options.columnNames.slice() : null;
+  const n0ColorsByDataRow = Array.isArray(options.n0ColorsByDataRow) ? options.n0ColorsByDataRow : [];
+  const useExcelTable = options.useExcelTable === true; // désactivé par défaut
+  if (typeof JSZip === 'undefined') throw new Error('JSZip indisponible');
+
+  const xmlEscape = (s) => String(s || '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  const zip = await JSZip.loadAsync(xlsxArrayBuffer);
+  const sheetFiles = Object.keys(zip.files).filter((p) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(p));
+  if (!sheetFiles.length) throw new Error('Aucune feuille xlsx trouvée');
+  const sheetPath = sheetFiles.sort()[0];
+  let sheetXml = await zip.file(sheetPath).async('string');
+
+  // Nettoyer filtres / tableaux résiduels
+  sheetXml = sheetXml.replace(/<autoFilter\b[^/]*\/>/gi, '');
+  sheetXml = sheetXml.replace(/<autoFilter\b[^>]*>[\s\S]*?<\/autoFilter>/gi, '');
+  sheetXml = sheetXml.replace(/<tableParts\b[^>]*>[\s\S]*?<\/tableParts>/gi, '');
+
+  // --- Styles PMG ---
+  const uniqueN0 = [];
+  const n0Index = new Map();
+  n0ColorsByDataRow.forEach((hex) => {
+    const h = String(hex || 'FFC000').replace(/^#/, '').toUpperCase();
+    if (!n0Index.has(h)) {
+      n0Index.set(h, uniqueN0.length);
+      uniqueN0.push(h);
+    }
+  });
+  if (!uniqueN0.length) {
+    uniqueN0.push('FFC000');
+    n0Index.set('FFC000', 0);
+  }
+
+  let fillsXml = `<fills count="${4 + uniqueN0.length}">`
+    + `<fill><patternFill patternType="none"/></fill>`
+    + `<fill><patternFill patternType="gray125"/></fill>`
+    + `<fill><patternFill patternType="solid"><fgColor rgb="FFFFC000"/><bgColor indexed="64"/></patternFill></fill>`
+    + `<fill><patternFill patternType="solid"><fgColor rgb="FF002060"/><bgColor indexed="64"/></patternFill></fill>`;
+  uniqueN0.forEach((h) => {
+    fillsXml += `<fill><patternFill patternType="solid"><fgColor rgb="FF${h}"/><bgColor indexed="64"/></patternFill></fill>`;
+  });
+  fillsXml += `</fills>`;
+
+  const fontsXml = `<fonts count="3">`
+    + `<font><sz val="11"/><color theme="1"/><name val="Calibri"/><family val="2"/></font>`
+    + `<font><b/><sz val="11"/><color rgb="FF000000"/><name val="Calibri"/><family val="2"/></font>`
+    + `<font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font>`
+    + `</fonts>`;
+
+  const bordersXmlFixed = `<borders count="2">`
+    + `<border><left/><right/><top/><bottom/><diagonal/></border>`
+    + `<border>`
+    + `<left style="thin"><color rgb="FF000000"/></left>`
+    + `<right style="thin"><color rgb="FF000000"/></right>`
+    + `<top style="thin"><color rgb="FF000000"/></top>`
+    + `<bottom style="thin"><color rgb="FF000000"/></bottom>`
+    + `<diagonal/>`
+    + `</border>`
+    + `</borders>`;
+
+  // styles: 0 default, 1 yellow center, 2 blue, 3 data, 4 yellow left (groupes G–J), 5+ n0
+  let cellXfs = `<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>`
+    + `<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>`
+    + `<xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>`
+    + `<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>`
+    + `<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>`;
+  uniqueN0.forEach((_, idx) => {
+    cellXfs += `<xf numFmtId="0" fontId="1" fillId="${4 + idx}" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>`;
+  });
+  const xfCount = 5 + uniqueN0.length;
+
+  zip.file('xl/styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  ${fontsXml}
+  ${fillsXml}
+  ${bordersXmlFixed}
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="${xfCount}">${cellXfs}</cellXfs>
+  <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+</styleSheet>`);
+
+  const styleYellow = 1;
+  const styleBlue = 2;
+  const styleData = 3;
+  const styleYellowLeft = 4;
+  const styleN0For = (hex) => {
+    const h = String(hex || 'FFC000').replace(/^#/, '').toUpperCase();
+    return 5 + (n0Index.has(h) ? n0Index.get(h) : 0);
+  };
+  const colLetterToIndex = (letters) => {
+    let n = 0;
+    const s = String(letters || '').toUpperCase();
+    for (let i = 0; i < s.length; i++) n = n * 26 + (s.charCodeAt(i) - 64);
+    return n - 1;
+  };
+  const hierCountOpt = parseInt(options.hierCount, 10);
+  const groupCol = Number.isFinite(hierCountOpt) ? hierCountOpt : -1;
+
+  sheetXml = sheetXml.replace(/<c\b([^>]*)>/g, (full, attrs) => {
+    const rm = attrs.match(/\br="([A-Z]+)(\d+)"/i);
+    if (!rm) return full;
+    const col = colLetterToIndex(rm[1]);
+    const row = parseInt(rm[2], 10);
+    let styleId = styleData;
+    if (row === 1) styleId = (col === groupCol) ? styleYellowLeft : styleYellow;
+    else if (row === 2) styleId = styleBlue;
+    else if (col === 0 && row >= 3) styleId = styleN0For(n0ColorsByDataRow[row - 3] || 'FFC000');
+    const next = attrs.replace(/\s*s="[^"]*"/i, '') + ` s="${styleId}"`;
+    return `<c${next}>`;
+  });
+
+  const encodeCol = (c) => {
+    let colLetters = '';
+    let n = c + 1;
+    while (n > 0) {
+      colLetters = String.fromCharCode(65 + ((n - 1) % 26)) + colLetters;
+      n = Math.floor((n - 1) / 26);
+    }
+    return colLetters;
+  };
+
+  const upsertCell = (addr, styleId, text) => {
+    const newCell = text != null
+      ? `<c r="${addr}" s="${styleId}" t="inlineStr"><is><t>${xmlEscape(text)}</t></is></c>`
+      : `<c r="${addr}" s="${styleId}"/>`;
+    const cellRe = new RegExp(`<c r="${addr}"[^>]*>[\\s\\S]*?</c>`, 'i');
+    const selfRe = new RegExp(`<c r="${addr}"[^/]*/>`, 'i');
+    if (cellRe.test(sheetXml)) sheetXml = sheetXml.replace(cellRe, newCell);
+    else if (selfRe.test(sheetXml)) sheetXml = sheetXml.replace(selfRe, newCell);
+    else if (/<row r="1"[^>]*>/i.test(sheetXml) && addr.endsWith('1')) {
+      sheetXml = sheetXml.replace(/(<row r="1"[^>]*>)/i, `$1${newCell}`);
+    } else if (/<row r="2"[^>]*>/i.test(sheetXml) && addr.endsWith('2')) {
+      sheetXml = sheetXml.replace(/(<row r="2"[^>]*>)/i, `$1${newCell}`);
+    }
+  };
+
+  // En-têtes L2 = noms colonnes (filtres)
+  if (columnNames && columnNames.length) {
+    for (let c = 0; c < columnNames.length; c++) {
+      upsertCell(`${encodeCol(c)}2`, styleBlue, columnNames[c]);
+    }
+  }
+
+  // Aucun FreezePanes (ni lignes ni colonnes) : seule façon d'éviter la duplication au scroll
+  // tout en gardant L1 jaune fusionnée + L2 bleue correctement affichées.
+  const sheetViewXml = `<sheetViews><sheetView tabSelected="1" workbookViewId="0"><selection activeCell="A1" sqref="A1"/></sheetView></sheetViews>`;
+
+  sheetXml = sheetXml.replace(/<sheetViews\b[^>]*>[\s\S]*?<\/sheetViews>/gi, '');
+  sheetXml = sheetXml.replace(/<sheetViews\b[^/]*\/>/gi, '');
+  // Retirer tout pane/freeze résiduel
+  sheetXml = sheetXml.replace(/<pane\b[^/]*\/>/gi, '');
+  sheetXml = sheetXml.replace(/<pane\b[^>]*>[\s\S]*?<\/pane>/gi, '');
+  if (/<dimension\b[^/]*\/>/i.test(sheetXml)) {
+    sheetXml = sheetXml.replace(/(<dimension\b[^/]*\/>)/i, `$1${sheetViewXml}`);
+  } else if (/<sheetPr\b[^>]*\/>/i.test(sheetXml)) {
+    sheetXml = sheetXml.replace(/(<sheetPr\b[^>]*\/>)/i, `$1${sheetViewXml}`);
+  } else {
+    sheetXml = sheetXml.replace(/<worksheet\b[^>]*>/i, (m) => m + sheetViewXml);
+  }
+
+  // AutoFilter après sheetData (ordre OOXML) — pas avant mergeCells
+  const filterXml = `<autoFilter ref="${xmlEscape(tableRef)}"/>`;
+  if (/<\/sheetData>/i.test(sheetXml)) {
+    sheetXml = sheetXml.replace(/<\/sheetData>/i, `</sheetData>${filterXml}`);
+  } else {
+    sheetXml = sheetXml.replace(/<\/worksheet>/i, `${filterXml}</worksheet>`);
+  }
+
+  if (!/<sheetFormatPr\b/i.test(sheetXml)) {
+    sheetXml = sheetXml.replace(
+      /(<sheetViews\b[\s\S]*?<\/sheetViews>)/i,
+      `$1<sheetFormatPr defaultRowHeight="15"/>`
+    );
+  }
+
+  if (useExcelTable) {
+    console.warn('useExcelTable ignoré : désactivé pour éviter la duplication FreezePanes');
+  }
+
+  zip.file(sheetPath, sheetXml);
+  return zip.generateAsync({ type: 'uint8array' });
 };
 
 window.exportPmgPDF = function() {
@@ -12617,7 +13329,7 @@ window.renderPmgGlobalGridTable = function(containerId = 'pmgMatrixGlobalGridCon
           </div>
         </div>
         <div style="display:flex; gap:8px; align-items:center;">
-          <button class="btn-ghost" style="padding:4px 10px; font-size:11px;" onclick="exportPmgExcel()">
+          <button class="btn-ghost" style="padding:4px 10px; font-size:11px;" onclick="openPmgExcelExportModal()" title="Exporter tous les projets ou choisir le(s) projet(s)">
             📊 Exporter Excel (.xls)
           </button>
           <button class="btn-primary" style="padding:4px 12px; font-size:11px;" onclick="savePmgStateToLocalStorage(); alert('💾 Sauvegarde locale effectuée avec succès !');">
