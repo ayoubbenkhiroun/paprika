@@ -3036,6 +3036,16 @@ tr:hover td {
   box-shadow: 0 4px 10px rgba(0, 0, 0, 0.04);
 }
 
+.kpi-card--clickable:hover {
+  border-color: var(--brand-primary);
+  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.12);
+}
+
+.kpi-card--clickable:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+}
+
 .kpi-title {
   font-size: 11px;
   font-weight: 700;

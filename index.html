@@ -20,7 +20,7 @@
     href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=Outfit:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Fira+Code:wght@400;500;600&display=swap"
     rel="stylesheet">
   <link rel="icon" type="image/png" href="img/loading.png">
-  <link rel="stylesheet" href="css/style.css?v=2026_c8_v3.0.26">
+  <link rel="stylesheet" href="css/style.css?v=2026_c8_v3.0.27">
   <script>
     if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
       navigator.serviceWorker.getRegistrations().then(function (regs) {
@@ -2924,7 +2924,7 @@
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 8px;">
                       <div style="display: flex; align-items: center; gap: 8px;">
                         <span style="font-size: 15px;">🏛️</span>
-                        <span style="font-weight: 700; font-size: 12.5px; color: var(--text-primary);">Processus Parents &amp; Sous-processus Partagés :</span>
+                        <span style="font-weight: 700; font-size: 12.5px; color: var(--text-primary);">Processus Parents :</span>
                         <span id="pmgParentCountBadge" style="font-size: 11px; padding: 2px 8px; border-radius: 12px; background: rgba(99, 102, 241, 0.12); color: #6366f1; font-weight: 600; border: 1px solid rgba(99, 102, 241, 0.25);">Détection auto</span>
                       </div>
                       <button class="btn-ghost" style="padding: 3px 10px; font-size: 11px; height: 26px; color: var(--brand-primary); font-weight: 600; border: 1px solid var(--border-color);" onclick="openPmgParentProcessModal()">
@@ -3469,27 +3469,41 @@
 
         <!-- Panel PMG Dashboard & Étude -->
         <div class="panel" id="panel-pmg-dashboard">
-          <!-- Grille de KPIs PMG -->
+          <!-- Ligne 1 : Complétude / Activités / I/O -->
           <div class="kpi-grid">
             <div class="kpi-card" style="border-left: 3px solid var(--info);">
               <div class="kpi-title">Score de Complétude</div>
               <div class="kpi-value" id="kpi-pmg-completeness">0%</div>
-              <div class="kpi-status" id="kpi-pmg-completeness-status">Documentation du processus</div>
+              <div class="kpi-status" id="kpi-pmg-completeness-status" title="Une activité est comptée si « Applicable dans quel cas ? » ou « Commentaires / Doc » est renseigné.">0 / 0 avec cas applicable ou commentaire</div>
             </div>
-            <div class="kpi-card" style="border-left: 3px solid var(--brand-primary);">
-              <div class="kpi-title">Complexité Globale</div>
-              <div class="kpi-value" id="kpi-pmg-complexity">N/A</div>
-              <div class="kpi-status" id="kpi-pmg-complexity-score">Score : 0 pts</div>
+            <div class="kpi-card" style="border-left: 3px solid var(--active-tab-text);">
+              <div class="kpi-title">Total Activités</div>
+              <div class="kpi-value" id="kpi-pmg-tasks">0</div>
+              <div class="kpi-status">Tâches &amp; Sous-processus</div>
             </div>
             <div class="kpi-card" style="border-left: 3px solid var(--ok);">
               <div class="kpi-title">Volume de Données (I/O)</div>
               <div class="kpi-value" id="kpi-pmg-io">0 variables</div>
               <div class="kpi-status">Variables d'entrées/sorties</div>
             </div>
-            <div class="kpi-card" style="border-left: 3px solid var(--active-tab-text);">
-              <div class="kpi-title">Total Activités</div>
-              <div class="kpi-value" id="kpi-pmg-tasks">0</div>
-              <div class="kpi-status">Tâches &amp; Sous-processus</div>
+          </div>
+
+          <!-- Ligne 2 : Complexité Globale (clic → détail formule / chart) -->
+          <div class="kpi-grid" style="grid-template-columns: 1fr; margin-top: 0;">
+            <div class="kpi-card kpi-card--clickable" id="kpi-pmg-complexity-card"
+              role="button" tabindex="0"
+              onclick="openPmgComplexityChart()"
+              onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openPmgComplexityChart();}"
+              title="Cliquer pour voir le détail de la formule et le graphique"
+              style="border-left: 3px solid var(--brand-primary); cursor: pointer;">
+              <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px;">
+                <div style="flex:1; min-width:0;">
+                  <div class="kpi-title">Complexité Globale</div>
+                  <div class="kpi-value" id="kpi-pmg-complexity">0/100</div>
+                  <div class="kpi-status" id="kpi-pmg-complexity-score">Faible — Processus simple à maintenir</div>
+                </div>
+                <span style="font-size:11px; font-weight:700; color:var(--brand-primary); white-space:nowrap; margin-top:2px;">Voir le détail →</span>
+              </div>
             </div>
           </div>
 
@@ -3796,13 +3810,6 @@
               </div>
             </div>
 
-            <div style="margin-left: auto; display: flex; align-items: center; align-self: center; padding-left: 8px;">
-              <button class="btn-ghost"
-                style="border: 1px solid var(--brand-primary); color: var(--brand-primary); font-weight: 700; font-size: 11.5px; height: 38px; padding: 0 12px; background: rgba(0,156,215,0.06); border-radius: 8px; display: flex; align-items: center; gap: 6px; white-space: nowrap;"
-                onclick="autoFillPmgMissingDoc()">
-                <span>✨</span> Assistant IA Auto-Doc
-              </button>
-            </div>
           </div>
 
           <!-- SOUS-VUE 1 : Matrice PMG Standard -->
@@ -4709,6 +4716,25 @@
   </div>
 
   <!-- Modal pour la gestion des Modes de Réalisation PMG -->
+  <!-- Modal détail Complexité Globale (formule + chart) -->
+  <div class="modal" id="modalPmgComplexityChart"
+    style="display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,0.6); z-index:9999; justify-content:center; align-items:center;"
+    onclick="if(event.target===this)closePmgComplexityChart()">
+    <div class="modal-content"
+      style="background:var(--bg-card); border-radius:var(--border-radius-md); padding:24px; max-width:640px; width:92%; border:1px solid var(--border-color); box-shadow:0 12px 36px rgba(0,0,0,0.45);">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; border-bottom:1px solid var(--border-color); padding-bottom:12px;">
+        <h3 style="font-size:15px; font-weight:700; color:var(--text-primary); margin:0;">Complexité Globale — détail</h3>
+        <button type="button" class="btn-ghost" onclick="closePmgComplexityChart()" style="padding:2px 8px; font-size:14px;">✕</button>
+      </div>
+      <p id="pmgComplexityFormulaText" style="font-size:12.5px; color:var(--text-secondary); margin:0 0 8px 0; line-height:1.5;"></p>
+      <p id="pmgComplexityBreakdownText" style="font-size:12px; color:var(--text-primary); margin:0 0 16px 0; line-height:1.55; font-weight:600;"></p>
+      <div style="position:relative; height:260px; margin-bottom:12px;">
+        <canvas id="pmgComplexityChartCanvas"></canvas>
+      </div>
+      <p id="pmgComplexityThresholdsText" style="font-size:11px; color:var(--text-tertiary); margin:0; line-height:1.5;"></p>
+    </div>
+  </div>
+
   <div class="modal" id="modalPmgRealizationModes"
     style="display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,0.6); z-index:9999; justify-content:center; align-items:center;">
     <div class="modal-content"
@@ -4780,6 +4806,27 @@
             💾 Appliquer &amp; Recalculer l'Arborescence
           </button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal revue affectation automatique Candidate Groups (Règle 1) -->
+  <div class="modal" id="modalPmgUserGroupAutoFix"
+    style="display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,0.65); z-index:10000; justify-content:center; align-items:center;"
+    onclick="if(event.target===this)cancelPmgUserGroupAutoFix()">
+    <div class="modal-content"
+      style="background:var(--bg-card); border-radius:var(--border-radius-md); padding:24px; max-width:760px; width:94%; max-height:88vh; display:flex; flex-direction:column; border:1px solid var(--border-color); box-shadow:0 12px 36px rgba(0,0,0,0.45);">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; border-bottom:1px solid var(--border-color); padding-bottom:12px;">
+        <div>
+          <h3 style="margin:0; font-size:15px; font-weight:700; color:var(--text-primary);">Revue — Affectation des Candidate Groups</h3>
+          <p style="margin:4px 0 0; font-size:12px; color:var(--text-secondary);">Modifiez les groupes proposés, puis validez. Ou retournez en arrière sans appliquer.</p>
+        </div>
+        <button type="button" class="btn-ghost" onclick="cancelPmgUserGroupAutoFix()" style="padding:2px 8px; font-size:14px;">✕</button>
+      </div>
+      <div id="pmgUserGroupAutoFixBody" style="flex:1; overflow-y:auto; margin-bottom:14px;"></div>
+      <div style="display:flex; justify-content:flex-end; gap:10px; border-top:1px solid var(--border-color); padding-top:14px;">
+        <button type="button" class="btn-ghost" onclick="cancelPmgUserGroupAutoFix()">← Retour sans appliquer</button>
+        <button type="button" class="btn-primary" style="padding:8px 16px; font-weight:700;" onclick="confirmPmgUserGroupAutoFix()">Valider l’affectation</button>
       </div>
     </div>
   </div>
@@ -5629,7 +5676,7 @@
   <script src="js/diff.js?v=2026_c8_v3.0.0"></script>
   <script src="js/autofix.js?v=2026_c8_v3.0.0"></script>
   <script src="js/cmd_palette.js?v=2026_c8_v3.0.0"></script>
-  <script src="js/pmg.js?v=2026_c8_v3.0.36"></script>
+  <script src="js/pmg.js?v=2026_c8_v3.0.46"></script>
   <script src="js/bpmn_lint.js?v=2026_c8_v3.0.0"></script>
   <script src="js/bpmn_lint_landscape.js?v=2026_c8_v3.0.0"></script>
   <script src="js/test_gen.js?v=2026_c8_v3.0.0"></script>

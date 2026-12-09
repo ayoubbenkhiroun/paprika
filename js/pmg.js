@@ -2126,23 +2126,21 @@ window.renderPmgParentFilterBar = function() {
   }
 
   const roots = batch.rootProcesses;
-  const shared = batch.sharedSubprocesses || [];
   const allActs = window.pmgTempSubprocesses || window.pmgActivities || [];
-  
+
+  if (window.pmgParentFilter === 'shared_only') {
+    window.pmgParentFilter = 'all';
+  }
+
   if (badge) {
     const pLabel = roots.map((r, i) => `P${i + 1}`).join(', ');
-    badge.classList.add('pmg-parent-count-badge-btn');
-    badge.setAttribute('role', 'button');
-    badge.setAttribute('tabindex', '0');
-    badge.title = 'Cliquer pour ouvrir le guide explicatif des processus parents & sous-processus partagés';
-    badge.onclick = () => window.openPmgSharedGuideModal('overview');
-    badge.onkeydown = (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        window.openPmgSharedGuideModal('overview');
-      }
-    };
-    badge.innerHTML = `${roots.length} Parent${roots.length > 1 ? 's' : ''} (${pLabel}) • ${shared.length} sous-processus partagé${shared.length > 1 ? 's' : ''} <span class="pmg-guide-info-dot" aria-hidden="true">i</span>`;
+    badge.classList.remove('pmg-parent-count-badge-btn');
+    badge.removeAttribute('role');
+    badge.removeAttribute('tabindex');
+    badge.removeAttribute('title');
+    badge.onclick = null;
+    badge.onkeydown = null;
+    badge.textContent = `${roots.length} Parent${roots.length > 1 ? 's' : ''} (${pLabel})`;
   }
 
   const currentFilter = window.pmgParentFilter || 'all';
@@ -2162,17 +2160,6 @@ window.renderPmgParentFilterBar = function() {
       </button>
     `;
   });
-
-  if (shared.length > 0) {
-    const sharedActs = allActs.filter(a => a.isSharedSubprocess);
-    const isAct = currentFilter === 'shared_only';
-    html += `
-      <button class="pmg-filter-chip ${isAct ? 'active' : ''}" style="display:inline-flex; align-items:center; ${isAct ? '' : 'color:#db2777; border-color:rgba(236, 72, 153, 0.4);'}" onclick="setPmgParentFilter('shared_only')" title="Filtrer l'arborescence sur les ${sharedActs.length} activités issues des ${shared.length} sous-processus partagés">
-        <span>🔗 Sous-processus Partagés (${sharedActs.length} act.)</span>
-        <span role="button" tabindex="0" class="pmg-shared-chip-guide-btn" onclick="event.stopPropagation(); openPmgSharedGuideModal('activities');" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();event.stopPropagation();openPmgSharedGuideModal('activities');}" title="Comprendre ce que signifie ce chiffre (${shared.length} sous-processus → ${sharedActs.length} activités)">i</span>
-      </button>
-    `;
-  }
 
   container.innerHTML = html;
 };
@@ -9894,9 +9881,6 @@ window.renderPmgBatchSummary = function(batchResult) {
         const metaParts = [];
         if (proj.versionTag) metaParts.push(`<span class="pmg-project-meta-tag">${escHtml(proj.versionTag)}</span>`);
         if (proj.platformVersion) metaParts.push(`<span class="pmg-project-meta-tag">${escHtml(proj.platformVersion)}</span>`);
-        const sharedBadge = proj.sharedSubprocessesCount > 0
-          ? `<span class="pmg-project-shared-tag" title="Sous-processus partagés avec un autre projet">🔗 ${proj.sharedSubprocessesCount} partagé${proj.sharedSubprocessesCount > 1 ? 's' : ''}</span>`
-          : '';
         const removeBtn = projects.length > 1
           ? `<button type="button" class="pmg-project-remove-btn" onclick="removePmgProject('${escAttr(proj.id)}')" title="Retirer ce projet du lot" aria-label="Retirer ce projet">✕</button>`
           : '';
@@ -9937,7 +9921,6 @@ window.renderPmgBatchSummary = function(batchResult) {
               <span>🔗 <strong>${subCount}</strong> sous-processus lié${subCount > 1 ? 's' : ''}</span>
               <span>⚡ <strong>${proj.activityCount}</strong> activité${proj.activityCount > 1 ? 's' : ''}</span>
               ${projMissing.length === 0 ? '<span style="color:var(--ok); font-weight:600;">✅ 0 warning</span>' : `<span style="color:var(--warn); font-weight:600;">⚠️ ${projMissing.length} warning${projMissing.length > 1 ? 's' : ''}</span>`}
-              ${sharedBadge}
               ${metaParts.join('')}
             </div>
             ${projMissingHtml}
@@ -11285,7 +11268,10 @@ window.savePmgDetails = function() {
     if (compValEl) compValEl.textContent = `${completeness}%`;
     
     const compStatusEl = document.getElementById('kpi-pmg-completeness-status');
-    if (compStatusEl) compStatusEl.textContent = `${documented} / ${total} tâches documentées`;
+    if (compStatusEl) {
+      compStatusEl.textContent = `${documented} / ${total} avec cas applicable ou commentaire`;
+      compStatusEl.title = 'Une activité est comptée si « Applicable dans quel cas ? » ou « Commentaires / Doc » est renseigné.';
+    }
     
     // Update doc preview
     const docPreviewEl = document.getElementById('pmgDocPreview');
@@ -13253,6 +13239,101 @@ function getVarName(str) {
   return str.trim();
 }
 
+window.closePmgComplexityChart = function() {
+  const modal = document.getElementById('modalPmgComplexityChart');
+  if (modal) modal.style.display = 'none';
+  if (window._pmgComplexityChartInstance) {
+    try { window._pmgComplexityChartInstance.destroy(); } catch (_) {}
+    window._pmgComplexityChartInstance = null;
+  }
+};
+
+window.openPmgComplexityChart = function() {
+  const modal = document.getElementById('modalPmgComplexityChart');
+  const canvas = document.getElementById('pmgComplexityChartCanvas');
+  if (!modal || !canvas) return;
+
+  const b = window._pmgComplexityBreakdown || {
+    tasksCount: 0, callActsCount: 0, callPoints: 0, totalVars: 0,
+    raw: 0, score: 0, label: 'Faible', phrase: 'Processus simple à maintenir'
+  };
+
+  const formulaEl = document.getElementById('pmgComplexityFormulaText');
+  if (formulaEl) {
+    formulaEl.innerHTML =
+      'Formule : <code style="font-size:11.5px;">min(100, round((tâches + Call×2 + variables) / 50 × 100))</code>';
+  }
+
+  const breakdownEl = document.getElementById('pmgComplexityBreakdownText');
+  if (breakdownEl) {
+    breakdownEl.textContent =
+      `${b.tasksCount} tâche(s) (+${b.tasksCount}) + ${b.callActsCount} Call Activity(s) (+${b.callPoints}) + ${b.totalVars} variable(s) (+${b.totalVars}) = ${b.raw} pts bruts → ${b.score}/100 (${b.label})`;
+  }
+
+  const thresholdsEl = document.getElementById('pmgComplexityThresholdsText');
+  if (thresholdsEl) {
+    thresholdsEl.textContent =
+      'Seuils : 0–24 Faible · 25–49 Moyenne · 50–74 Élevée · 75–100 Critique. ' +
+      '50 points bruts correspondent à 100/100. ' + b.phrase;
+  }
+
+  modal.style.display = 'flex';
+
+  if (typeof Chart === 'undefined') return;
+
+  if (window._pmgComplexityChartInstance) {
+    try { window._pmgComplexityChartInstance.destroy(); } catch (_) {}
+    window._pmgComplexityChartInstance = null;
+  }
+
+  const labels = [
+    `Tâches (${b.tasksCount})`,
+    `Call Activities ×2 (${b.callActsCount})`,
+    `Variables I/O (${b.totalVars})`
+  ];
+  const data = [b.tasksCount, b.callPoints, b.totalVars];
+  const hasData = data.some((v) => v > 0);
+
+  window._pmgComplexityChartInstance = new Chart(canvas.getContext('2d'), {
+    type: 'doughnut',
+    data: {
+      labels: hasData ? labels : ['Aucune donnée'],
+      datasets: [{
+        data: hasData ? data : [1],
+        backgroundColor: hasData
+          ? ['#2563eb', '#7c3aed', '#059669']
+          : ['#e2e8f0'],
+        borderWidth: 0
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: {
+          position: 'bottom',
+          labels: { boxWidth: 12, font: { size: 11 } }
+        },
+        title: {
+          display: true,
+          text: `Contribution aux ${b.raw} pts bruts → score ${b.score}/100`,
+          font: { size: 13, weight: '600' }
+        },
+        tooltip: {
+          callbacks: {
+            label: (ctx) => {
+              if (!hasData) return 'Chargez des processus BPMN';
+              const val = ctx.raw || 0;
+              const pct = b.raw > 0 ? Math.round((val / b.raw) * 100) : 0;
+              return ` ${ctx.label}: ${val} pts (${pct}%)`;
+            }
+          }
+        }
+      }
+    }
+  });
+};
+
 // Render PMG Dashboard view (KPIs, Decision support, Breakdown stats, Documentation preview)
 window.renderPmgDashboard = function() {
   const activities = window.pmgActivities || [];
@@ -13274,7 +13355,10 @@ window.renderPmgDashboard = function() {
   if (compValEl) compValEl.textContent = `${completeness}%`;
   
   const compStatusEl = document.getElementById('kpi-pmg-completeness-status');
-  if (compStatusEl) compStatusEl.textContent = `${documented} / ${total} tâches documentées`;
+  if (compStatusEl) {
+    compStatusEl.textContent = `${documented} / ${total} avec cas applicable ou commentaire`;
+    compStatusEl.title = 'Une activité est comptée si « Applicable dans quel cas ? » ou « Commentaires / Doc » est renseigné.';
+  }
   
   // 2. Volume of unique variables
   const uniqueVars = new Set();
@@ -13297,7 +13381,7 @@ window.renderPmgDashboard = function() {
   const tasksValEl = document.getElementById('kpi-pmg-tasks');
   if (tasksValEl) tasksValEl.textContent = total;
   
-  // 4. Complexity score
+  // 4. Complexity score (/100) — raw = tâches + Call×2 + variables I/O uniques
   let callActsCount = 0;
   let tasksCount = 0;
   activities.forEach(act => {
@@ -13307,29 +13391,46 @@ window.renderPmgDashboard = function() {
       tasksCount++;
     }
   });
-  // Formula: Tasks + CallActivities * 2 + uniqueVars
-  const complexityScore = tasksCount + callActsCount * 2 + totalVars;
-  let complexityLabel = "Faible";
-  let complexityColor = "var(--ok)";
-  if (complexityScore >= 10 && complexityScore < 25) {
-    complexityLabel = "Moyenne";
-    complexityColor = "var(--info)";
-  } else if (complexityScore >= 25 && complexityScore < 50) {
-    complexityLabel = "Élevée";
-    complexityColor = "var(--warn)";
-  } else if (complexityScore >= 50) {
-    complexityLabel = "Critique";
-    complexityColor = "var(--err)";
+  const callPoints = callActsCount * 2;
+  const complexityRaw = tasksCount + callPoints + totalVars;
+  // 50 pts bruts (ancien seuil Critique) = 100/100
+  const complexityScore = Math.min(100, Math.round((complexityRaw / 50) * 100));
+  let complexityLabel = 'Faible';
+  let complexityPhrase = 'Processus simple à maintenir';
+  let complexityColor = 'var(--ok)';
+  if (complexityScore >= 25 && complexityScore < 50) {
+    complexityLabel = 'Moyenne';
+    complexityPhrase = 'Complexité modérée, documentation recommandée';
+    complexityColor = 'var(--info)';
+  } else if (complexityScore >= 50 && complexityScore < 75) {
+    complexityLabel = 'Élevée';
+    complexityPhrase = 'Processus dense : surveiller Call Activities et variables';
+    complexityColor = 'var(--warn)';
+  } else if (complexityScore >= 75) {
+    complexityLabel = 'Critique';
+    complexityPhrase = 'Complexité élevée, revue d’architecture conseillée';
+    complexityColor = 'var(--err)';
   }
-  
+
+  window._pmgComplexityBreakdown = {
+    tasksCount,
+    callActsCount,
+    callPoints,
+    totalVars,
+    raw: complexityRaw,
+    score: complexityScore,
+    label: complexityLabel,
+    phrase: complexityPhrase
+  };
+
   const compLabelEl = document.getElementById('kpi-pmg-complexity');
   if (compLabelEl) {
-    compLabelEl.textContent = complexityLabel;
+    compLabelEl.textContent = `${complexityScore}/100`;
     compLabelEl.style.color = complexityColor;
   }
-  
+
   const compScoreEl = document.getElementById('kpi-pmg-complexity-score');
-  if (compScoreEl) compScoreEl.textContent = `Score : ${complexityScore} pts`;
+  if (compScoreEl) compScoreEl.textContent = `${complexityLabel} — ${complexityPhrase}`;
   
   // 5. Diagnostics & Alerts (Aide à la décision)
   const alertContainer = document.getElementById('pmgDecisionAlerts');
@@ -13646,7 +13747,7 @@ window.generatePmgMarkdown = function() {
   md += `- **Description / Objectif** : ${desc}\n\n`;
   
   md += `## 2. Indicateurs Globaux & KPIs\n`;
-  md += `- **Taux de Complétude Documentaire** : **${completeness}%** (${documented} / ${total} tâches documentées)\n`;
+  md += `- **Taux de Complétude Documentaire** : **${completeness}%** (${documented} / ${total} avec cas applicable ou commentaire)\n`;
   md += `- **Nombre Total d'Activités** : ${total}\n`;
   md += `- **Volume de Données (I/O)** : ${totalVars} variable(s) unique(s) échangée(s)\n\n`;
   
@@ -13761,7 +13862,7 @@ window.generatePmgHtml = function(isForPrint) {
     <div style="margin-bottom: 20px; background: ${isForPrint ? '#f8fafc' : 'rgba(255,255,255,0.02)'}; border: 1px solid ${isForPrint ? '#cbd5e1' : 'var(--border-color)'}; padding: 15px; border-radius: 6px;">
       <h2 style="margin-top:0; border:none; padding-bottom:0; font-size: 15px; color:${isForPrint ? '#1e293b' : 'var(--text-primary)'}; font-weight:600; margin-bottom: 10px;">2. Indicateurs Globaux &amp; KPIs</h2>
       <ul style="margin: 0; padding-left: 20px; color:${isForPrint ? '#0f172a' : 'inherit'}; font-size:12.5px;">
-        <li>Taux de Complétude de la Documentation : <strong>${completeness}%</strong> (${documented} / ${total} tâches documentées)</li>
+        <li>Taux de Complétude de la Documentation : <strong>${completeness}%</strong> (${documented} / ${total} avec cas applicable ou commentaire)</li>
         <li>Nombre total d'activités modélisées : <strong>${total}</strong></li>
         <li>Volume de variables de données : <strong>${totalVars}</strong> variables uniques échangées</li>
       </ul>
@@ -15454,9 +15555,13 @@ window.renderPmgGovernanceAudit = function(containerId = 'pmgGovernanceAuditCont
         </div>
         <div style="font-size:11.5px;">
           ${userTasksMissingGroup.length === 0 
-            ? '<span style="color:var(--ok);">✅ Toutes les User Tasks ont un groupe candidat.</span>' 
+            ? `<div style="color:var(--ok); margin-bottom:8px;">✅ Toutes les User Tasks ont un groupe candidat.</div>
+               ${userTasks.length > 0 ? `<button class="btn-ghost" style="font-size:11px; padding:4px 8px; border:1px solid var(--brand-primary); color:var(--brand-primary);" onclick="editPmgUserGroups('${containerId}')">✏️ Modifier les groupes candidats</button>` : ''}`
             : `<div style="color:var(--warn); margin-bottom:6px;">⚠️ <strong>${userTasksMissingGroup.length} User Task(s) sans groupe :</strong> ${userTasksMissingGroup.map(u => `<code>${escHtml(u.name)}</code>`).slice(0, 3).join(', ')}${userTasksMissingGroup.length > 3 ? '...' : ''}</div>
-               <button class="btn-ghost" style="font-size:11px; padding:4px 8px; border:1px solid var(--brand-primary); color:var(--brand-primary);" onclick="autoFixPmgUserGroups(); renderPmgGovernanceAudit('${containerId}');">✨ Affecter automatiquement depuis les Entités</button>`
+               <div style="display:flex; flex-wrap:wrap; gap:6px;">
+                 <button class="btn-ghost" style="font-size:11px; padding:4px 8px; border:1px solid var(--brand-primary); color:var(--brand-primary);" onclick="autoFixPmgUserGroups('${containerId}')">✨ Proposer l’affectation (revue)</button>
+                 <button class="btn-ghost" style="font-size:11px; padding:4px 8px; border:1px solid var(--border-color); color:var(--text-primary);" onclick="editPmgUserGroups('${containerId}')">✏️ Modifier</button>
+               </div>`
           }
         </div>
       </div>
@@ -15494,8 +15599,7 @@ window.renderPmgGovernanceAudit = function(containerId = 'pmgGovernanceAuditCont
         <div style="font-size:11.5px;">
           ${tasksMissingCase.length === 0 
             ? '<span style="color:var(--ok);">✅ 100% des tâches ont leur condition renseignée.</span>' 
-            : `<div style="color:var(--warn); margin-bottom:6px;">⚠️ <strong>${tasksMissingCase.length} tâche(s)</strong> sans condition.</div>
-               <button class="btn-ghost" style="font-size:11px; padding:4px 8px; border:1px solid var(--brand-primary); color:var(--brand-primary);" onclick="autoFillPmgMissingDoc(); renderPmgGovernanceAudit('${containerId}');">✨ Suggérer les conditions manquantes</button>`
+            : `<span style="color:var(--warn);">⚠️ <strong>${tasksMissingCase.length} tâche(s)</strong> sans condition.</span>`
           }
         </div>
       </div>
@@ -15524,7 +15628,7 @@ window.renderPmgGovernanceAudit = function(containerId = 'pmgGovernanceAuditCont
       <div class="pmg-gov-card">
         <div class="pmg-gov-header">
           <div class="pmg-gov-rule-title">
-            <span>🏢</span> Règle 5 : Affectation des Pools &amp; Entités
+            <span>🏢</span> Règle 5 : Affectation des entités
           </div>
           <span class="pmg-badge-${r5Score >= 85 ? 'ok' : 'warn'}">${r5Score}%</span>
         </div>
@@ -15545,25 +15649,172 @@ window.renderPmgGovernanceAudit = function(containerId = 'pmgGovernanceAuditCont
   container.innerHTML = html;
 };
 
-window.autoFixPmgUserGroups = function() {
-  const activities = window.pmgActivities.length > 0 ? window.pmgActivities : (window.pmgTempSubprocesses || []);
-  let fixed = 0;
-  activities.forEach(act => {
-    if ((act.type || '').toLowerCase().includes('user') && (!act.userGroup || act.userGroup.trim() === '')) {
-      const entClean = (act.entity && act.entity !== 'Non défini' ? act.entity : 'Operateurs')
-        .replace(/[^a-zA-Z0-9]/g, '_')
-        .replace(/_+/g, '_')
-        .replace(/^_|_$/g, '');
-      act.userGroup = `Gestionnaires_${entClean || 'Metier'}`;
-      act.userGroupWarning = false;
-      fixed++;
-    }
+window._pmgUserGroupAutoFixDraft = null;
+
+window._pmgSuggestUserGroupFromEntity = function(act) {
+  const entClean = (act.entity && act.entity !== 'Non défini' ? act.entity : 'Operateurs')
+    .replace(/[^a-zA-Z0-9]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '');
+  return `Gestionnaires_${entClean || 'Metier'}`;
+};
+
+window._openPmgUserGroupReviewModal = function(opts) {
+  const options = opts || {};
+  const mode = options.mode === 'edit' ? 'edit' : 'propose';
+  const containerId = options.containerId || 'pmgGovernanceAuditContainer';
+  const activities = (window.pmgActivities && window.pmgActivities.length > 0)
+    ? window.pmgActivities
+    : (window.pmgTempSubprocesses || []);
+
+  const proposals = [];
+  activities.forEach((act, idx) => {
+    if (!(act.type || '').toLowerCase().includes('user')) return;
+    const current = (act.userGroup || '').trim();
+    if (mode === 'propose' && current) return;
+    const key = act.uniqueId || act.id || `idx_${idx}`;
+    proposals.push({
+      key,
+      name: act.name || act.id || key,
+      entity: act.entity || 'Non défini',
+      suggested: current || window._pmgSuggestUserGroupFromEntity(act),
+      process: act.rootParentName || act.parentProcessName || ''
+    });
   });
+
+  if (!proposals.length) {
+    const msg = mode === 'edit'
+      ? 'Aucune User Task à modifier.'
+      : 'Aucune User Task sans groupe candidat à proposer.';
+    if (typeof window.appAlert === 'function') window.appAlert(msg, { type: 'info' });
+    else alert(msg);
+    return;
+  }
+
+  window._pmgUserGroupAutoFixDraft = { containerId, proposals, mode };
+
+  const body = document.getElementById('pmgUserGroupAutoFixBody');
+  const modal = document.getElementById('modalPmgUserGroupAutoFix');
+  if (!body || !modal) return;
+
+  const titleEl = modal.querySelector('h3');
+  if (titleEl) {
+    titleEl.textContent = mode === 'edit'
+      ? 'Modifier — Groupes candidats des User Tasks'
+      : 'Revue — Affectation des Candidate Groups';
+  }
+  const hintEl = modal.querySelector('.modal-content > div > p');
+  if (hintEl) {
+    hintEl.textContent = mode === 'edit'
+      ? 'Corrigez les groupes déjà assignés, puis validez. Ou retournez en arrière sans appliquer.'
+      : 'Modifiez les groupes proposés, puis validez. Ou retournez en arrière sans appliquer.';
+  }
+
+  const colLabel = mode === 'edit' ? 'Groupe candidat' : 'Groupe candidat proposé';
+  const intro = mode === 'edit'
+    ? `<strong style="color:var(--text-primary);">${proposals.length}</strong> User Task(s) — corrigez les groupes puis validez.`
+    : `<strong style="color:var(--text-primary);">${proposals.length}</strong> User Task(s) sans groupe — propositions générées depuis l’entité. Modifiez si besoin avant validation.`;
+
+  body.innerHTML = `
+    <div style="font-size:12px; color:var(--text-secondary); margin-bottom:10px;">${intro}</div>
+    <div style="border:1px solid var(--border-color); border-radius:8px; overflow:hidden;">
+      <table style="width:100%; border-collapse:collapse; font-size:12px;">
+        <thead>
+          <tr style="background:var(--bg-hover);">
+            <th style="text-align:left; padding:8px 10px; border-bottom:1px solid var(--border-color);">Activité</th>
+            <th style="text-align:left; padding:8px 10px; border-bottom:1px solid var(--border-color);">Entité</th>
+            <th style="text-align:left; padding:8px 10px; border-bottom:1px solid var(--border-color);">${colLabel}</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${proposals.map((p, i) => `
+            <tr>
+              <td style="padding:8px 10px; border-bottom:1px solid var(--border-color); vertical-align:middle;">
+                <div style="font-weight:700; color:var(--text-primary);">${escHtml(p.name)}</div>
+                ${p.process ? `<div style="font-size:10.5px; color:var(--text-tertiary); margin-top:2px;">${escHtml(p.process)}</div>` : ''}
+              </td>
+              <td style="padding:8px 10px; border-bottom:1px solid var(--border-color); vertical-align:middle; color:var(--text-secondary);">${escHtml(p.entity)}</td>
+              <td style="padding:8px 10px; border-bottom:1px solid var(--border-color); vertical-align:middle;">
+                <input type="text" class="pmg-ug-autofix-input" data-idx="${i}" value="${escAttr(p.suggested)}"
+                  style="width:100%; height:32px; font-size:12px; border-radius:6px; border:1px solid var(--border-color); background:var(--bg-primary); color:var(--text-primary); padding:4px 8px; box-sizing:border-box;">
+              </td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+
+  modal.style.display = 'flex';
+};
+
+/** Ouvre une revue éditable des groupes proposés — rien n’est appliqué tant que l’utilisateur ne valide pas. */
+window.autoFixPmgUserGroups = function(containerId) {
+  window._openPmgUserGroupReviewModal({ mode: 'propose', containerId });
+};
+
+/** Modifie les groupes déjà assignés (après validation / erreur). */
+window.editPmgUserGroups = function(containerId) {
+  window._openPmgUserGroupReviewModal({ mode: 'edit', containerId });
+};
+
+window.cancelPmgUserGroupAutoFix = function() {
+  window._pmgUserGroupAutoFixDraft = null;
+  const modal = document.getElementById('modalPmgUserGroupAutoFix');
+  if (modal) modal.style.display = 'none';
+};
+
+window.confirmPmgUserGroupAutoFix = function() {
+  const draft = window._pmgUserGroupAutoFixDraft;
+  if (!draft || !Array.isArray(draft.proposals)) {
+    window.cancelPmgUserGroupAutoFix();
+    return;
+  }
+
+  const inputs = document.querySelectorAll('#pmgUserGroupAutoFixBody .pmg-ug-autofix-input');
+  const byKey = new Map();
+  const isEditMode = draft.mode === 'edit';
+  inputs.forEach((inp) => {
+    const idx = parseInt(inp.getAttribute('data-idx'), 10);
+    const prop = draft.proposals[idx];
+    if (!prop) return;
+    const val = String(inp.value || '').trim();
+    if (val || isEditMode) byKey.set(prop.key, val);
+  });
+
+  const activities = (window.pmgActivities && window.pmgActivities.length > 0)
+    ? window.pmgActivities
+    : (window.pmgTempSubprocesses || []);
+
+  const isEdit = draft.mode === 'edit';
+  let fixed = 0;
+  activities.forEach((act, idx) => {
+    const key = act.uniqueId || act.id || `idx_${idx}`;
+    if (!byKey.has(key)) return;
+    if (!(act.type || '').toLowerCase().includes('user')) return;
+    if (!isEdit && (act.userGroup || '').trim()) return;
+    const next = byKey.get(key);
+    if ((act.userGroup || '').trim() === next) return;
+    act.userGroup = next;
+    act.userGroupWarning = !next;
+    fixed++;
+  });
+
   if (window.renderPmgStep2ManualTable) window.renderPmgStep2ManualTable();
+  if (window.renderPmgStep3ManualTable) window.renderPmgStep3ManualTable();
   if (window.renderPmgMatrix) window.renderPmgMatrix();
   if (window.renderAllPmgStepKpis) window.renderAllPmgStepKpis();
-  window.savePmgStateToLocalStorage();
-  alert(`✅ ${fixed} groupe(s) candidat(s) assigné(s) automatiquement aux User Tasks.`);
+  if (window.savePmgStateToLocalStorage) window.savePmgStateToLocalStorage();
+
+  const containerId = draft.containerId || 'pmgGovernanceAuditContainer';
+  window.cancelPmgUserGroupAutoFix();
+  if (window.renderPmgGovernanceAudit) window.renderPmgGovernanceAudit(containerId);
+
+  const msg = isEdit
+    ? `✅ ${fixed} groupe(s) candidat(s) mis à jour.`
+    : `✅ ${fixed} groupe(s) candidat(s) validé(s) et assigné(s) aux User Tasks.`;
+  if (typeof window.appAlert === 'function') window.appAlert(msg, { type: 'success' });
+  else alert(msg);
 };
 
 window.autoHarmonizePmgModes = function() {
@@ -15751,11 +16002,15 @@ window.renderPmgRaciMatrix = function(containerId = 'pmgRaciContainer') {
 window.pmgIoCrossState = window.pmgIoCrossState || {
   search: '',
   statusFilter: 'all',
-  processFilter: 'all',
+  processFilter: 'all', // id du processus parent (projet racine)
+  fileFilter: 'all',    // nom de fichier BPMN du projet sélectionné
   viewMode: 'lineage', // 'lineage' or 'matrix'
   page: 1,
   pageSize: 25
 };
+if (typeof window.pmgIoCrossState.fileFilter === 'undefined') {
+  window.pmgIoCrossState.fileFilter = 'all';
+}
 
 window.renderPmgIoCrossMatrix = function(containerId = 'pmgIoCrossContainer') {
   let container = document.getElementById(containerId);
@@ -15783,19 +16038,54 @@ window.renderPmgIoCrossMatrix = function(containerId = 'pmgIoCrossContainer') {
     return s;
   }
 
-  // 1. Collect all unique processes for filtering
-  const processNamesSet = new Set();
-  activities.forEach(a => {
-    const p = a.parentProcessName || a.rootParentName;
-    if (p) processNamesSet.add(p);
-  });
-  const allProcessNames = Array.from(processNamesSet).sort();
+  // 1. Processus parents = racines des projets téléchargés uniquement
+  const batch = window.pmgBatchResult || {};
+  const parentProjects = (Array.isArray(batch.projectSummaries) && batch.projectSummaries.length)
+    ? batch.projectSummaries.slice()
+    : ((batch.rootProcesses || []).map((r) => ({
+        id: r.id,
+        name: r.name || r.id,
+        fileName: r.fileName || ''
+      })));
+  parentProjects.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'fr'));
+
+  const stateEarly = window.pmgIoCrossState;
+  // Fichiers BPMN du projet sélectionné (ou tous si « all »)
+  const bpmnFileEntries = (() => {
+    const selectedId = stateEarly.processFilter;
+    if (selectedId && selectedId !== 'all' && typeof window.pmgCamundaGetProjectFileEntries === 'function') {
+      return window.pmgCamundaGetProjectFileEntries(selectedId)
+        .map((x) => (x && x.entry ? (x.entry.fileName || x.entry.name || '') : ''))
+        .filter(Boolean);
+    }
+    const names = new Set();
+    parentProjects.forEach((p) => {
+      if (typeof window.pmgCamundaGetProjectFileEntries === 'function') {
+        window.pmgCamundaGetProjectFileEntries(p.id).forEach((x) => {
+          const fn = x && x.entry ? (x.entry.fileName || x.entry.name || '') : '';
+          if (fn) names.add(fn);
+        });
+      } else if (p.fileName) {
+        names.add(p.fileName);
+      }
+    });
+    if (!names.size) {
+      activities.forEach((a) => { if (a.fileName) names.add(a.fileName); });
+    }
+    return Array.from(names).sort((a, b) => a.localeCompare(b, 'fr'));
+  })();
+  if (stateEarly.fileFilter !== 'all' && !bpmnFileEntries.includes(stateEarly.fileFilter)) {
+    stateEarly.fileFilter = 'all';
+  }
 
   // 2. Map all variables with their producers, consumers, and metadata
   const varMap = new Map();
 
   activities.forEach(act => {
     const parentProc = act.parentProcessName || act.rootParentName || 'Processus Principal';
+    const rootParent = act.rootParentName || parentProc;
+    const rootParentId = act.rootParentId || '';
+    const fileName = act.fileName || '';
     const entity = act.entity || 'Non défini';
 
     (act.inputs || []).forEach(inVar => {
@@ -15808,13 +16098,22 @@ window.renderPmgIoCrossMatrix = function(containerId = 'pmgIoCrossContainer') {
           consumers: [],
           producerProcs: new Set(),
           consumerProcs: new Set(),
+          producerRootIds: new Set(),
+          consumerRootIds: new Set(),
+          producerFiles: new Set(),
+          consumerFiles: new Set(),
           producerEntities: new Set(),
           consumerEntities: new Set()
         });
       }
       const item = varMap.get(v);
-      item.consumers.push({ actName: act.name, actId: act.id, process: parentProc, entity: entity, type: act.type });
+      item.consumers.push({
+        actName: act.name, actId: act.id, process: parentProc,
+        rootParent, rootParentId, fileName, entity, type: act.type
+      });
       item.consumerProcs.add(parentProc);
+      if (rootParentId) item.consumerRootIds.add(rootParentId);
+      if (fileName) item.consumerFiles.add(fileName);
       item.consumerEntities.add(entity);
     });
 
@@ -15828,13 +16127,22 @@ window.renderPmgIoCrossMatrix = function(containerId = 'pmgIoCrossContainer') {
           consumers: [],
           producerProcs: new Set(),
           consumerProcs: new Set(),
+          producerRootIds: new Set(),
+          consumerRootIds: new Set(),
+          producerFiles: new Set(),
+          consumerFiles: new Set(),
           producerEntities: new Set(),
           consumerEntities: new Set()
         });
       }
       const item = varMap.get(v);
-      item.producers.push({ actName: act.name, actId: act.id, process: parentProc, entity: entity, type: act.type });
+      item.producers.push({
+        actName: act.name, actId: act.id, process: parentProc,
+        rootParent, rootParentId, fileName, entity, type: act.type
+      });
       item.producerProcs.add(parentProc);
+      if (rootParentId) item.producerRootIds.add(rootParentId);
+      if (fileName) item.producerFiles.add(fileName);
       item.producerEntities.add(entity);
     });
   });
@@ -15858,7 +16166,7 @@ window.renderPmgIoCrossMatrix = function(containerId = 'pmgIoCrossContainer') {
     } else if (isInterProcess) {
       status = 'inter_process';
       statusLabel = 'Flux Inter-Processus';
-      statusBadge = '<span style="background:rgba(139,92,246,0.12); color:#7c3aed; border:1px solid rgba(139,92,246,0.3); padding:3px 8px; border-radius:12px; font-size:11px; font-weight:700;">🔄 Inter-Processus</span>';
+      statusBadge = '<span title="Variable produite dans un processus et consommée dans un autre (ou dans plusieurs processus). Elle traverse les frontières entre BPMN / Call Activities." style="background:rgba(139,92,246,0.12); color:#7c3aed; border:1px solid rgba(139,92,246,0.3); padding:3px 8px; border-radius:12px; font-size:11px; font-weight:700; cursor:help;">🔄 Inter-Processus</span>';
     }
 
     return {
@@ -15898,9 +16206,20 @@ window.renderPmgIoCrossMatrix = function(containerId = 'pmgIoCrossContainer') {
     }
 
     if (state.processFilter !== 'all') {
-      const inProds = Array.from(v.producerProcs).includes(state.processFilter);
-      const inCons = Array.from(v.consumerProcs).includes(state.processFilter);
-      if (!inProds && !inCons) return false;
+      const inProds = v.producerRootIds && v.producerRootIds.has(state.processFilter);
+      const inCons = v.consumerRootIds && v.consumerRootIds.has(state.processFilter);
+      // Fallback legacy : match par nom de processus parent
+      const selectedProj = parentProjects.find((p) => p.id === state.processFilter);
+      const selectedName = selectedProj ? (selectedProj.name || '') : '';
+      const inProdsName = selectedName && Array.from(v.producerProcs || []).includes(selectedName);
+      const inConsName = selectedName && Array.from(v.consumerProcs || []).includes(selectedName);
+      if (!inProds && !inCons && !inProdsName && !inConsName) return false;
+    }
+
+    if (state.fileFilter && state.fileFilter !== 'all') {
+      const inProdFile = v.producerFiles && v.producerFiles.has(state.fileFilter);
+      const inConsFile = v.consumerFiles && v.consumerFiles.has(state.fileFilter);
+      if (!inProdFile && !inConsFile) return false;
     }
 
     return true;
@@ -15915,6 +16234,9 @@ window.renderPmgIoCrossMatrix = function(containerId = 'pmgIoCrossContainer') {
 
   window.setPmgIoCrossFilter = function(key, val) {
     window.pmgIoCrossState[key] = val;
+    if (key === 'processFilter') {
+      window.pmgIoCrossState.fileFilter = 'all';
+    }
     window.pmgIoCrossState.page = 1;
     window.renderPmgIoCrossMatrix(containerId);
   };
@@ -16176,8 +16498,12 @@ window.renderPmgIoCrossMatrix = function(containerId = 'pmgIoCrossContainer') {
             <div style="font-size:10px; text-transform:uppercase; color:#d97706; font-weight:700;">⚠️ Sorties Non Lues</div>
             <div style="font-size:16px; font-weight:800; color:#d97706;">${deadOutputCount}</div>
           </div>
-          <div style="background:rgba(139,92,246,0.06); padding:6px 12px; border-radius:8px; border:1px solid rgba(139,92,246,0.25); text-align:center;">
-            <div style="font-size:10px; text-transform:uppercase; color:#7c3aed; font-weight:700;">🔄 Inter-Processus</div>
+          <div title="🔄 Inter-Processus : variable produite dans un processus et consommée dans un autre (ou dans plusieurs processus). Elle traverse les frontières entre BPMN / Call Activities."
+            style="background:rgba(139,92,246,0.06); padding:6px 12px; border-radius:8px; border:1px solid rgba(139,92,246,0.25); text-align:center; cursor:help;">
+            <div style="font-size:10px; text-transform:uppercase; color:#7c3aed; font-weight:700; display:flex; align-items:center; justify-content:center; gap:4px;">
+              🔄 Inter-Processus
+              <span aria-hidden="true" style="display:inline-flex; width:14px; height:14px; border-radius:50%; border:1px solid #7c3aed; color:#7c3aed; font-size:9px; font-weight:800; align-items:center; justify-content:center; line-height:1;">?</span>
+            </div>
             <div style="font-size:16px; font-weight:800; color:#7c3aed;">${interProcessCount}</div>
           </div>
         </div>
@@ -16206,12 +16532,22 @@ window.renderPmgIoCrossMatrix = function(containerId = 'pmgIoCrossContainer') {
           <option value="inter_process" ${state.statusFilter === 'inter_process' ? 'selected' : ''}>🔄 Inter-Processus (${interProcessCount})</option>
         </select>
 
-        <!-- Filter Process -->
+        <!-- Processus Parent = racines des projets téléchargés uniquement -->
         <select class="srch"
           onchange="window.setPmgIoCrossFilter('processFilter', this.value)"
-          style="height:36px; font-size:12px; min-width:180px; border-radius:6px;">
-          <option value="all" ${state.processFilter === 'all' ? 'selected' : ''}>🏛️ Tous les Processus Parent</option>
-          ${allProcessNames.map(p => `<option value="${escHtml(p)}" ${state.processFilter === p ? 'selected' : ''}>${escHtml(p)}</option>`).join('')}
+          title="Processus parents (racines) des projets importés"
+          style="height:36px; font-size:12px; min-width:200px; border-radius:6px;">
+          <option value="all" ${state.processFilter === 'all' ? 'selected' : ''}>🏛️ Tous les Processus Parent (${parentProjects.length})</option>
+          ${parentProjects.map((p) => `<option value="${escHtml(p.id)}" ${state.processFilter === p.id ? 'selected' : ''}>${escHtml(p.name || p.id)}</option>`).join('')}
+        </select>
+
+        <!-- Fichiers BPMN du projet sélectionné -->
+        <select class="srch"
+          onchange="window.setPmgIoCrossFilter('fileFilter', this.value)"
+          title="Fichiers BPMN du projet sélectionné"
+          style="height:36px; font-size:12px; min-width:200px; border-radius:6px;">
+          <option value="all" ${state.fileFilter === 'all' ? 'selected' : ''}>📄 Tous les fichiers BPMN (${bpmnFileEntries.length})</option>
+          ${bpmnFileEntries.map((fn) => `<option value="${escHtml(fn)}" ${state.fileFilter === fn ? 'selected' : ''}>${escHtml(fn)}</option>`).join('')}
         </select>
 
         <!-- View Switcher (Lineage Cards vs 2D Matrix) -->
